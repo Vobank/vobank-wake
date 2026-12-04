@@ -29,10 +29,10 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   allowed on AC power (`doctor --checkin` checks this). It also needs a **sleep timeout** ("Sleep after", not
   Never; 30 minutes is recommended: `powercfg /change standby-timeout-ac 30`), otherwise after a wake the PC stays
   on until you put it to sleep.
-- A hold ends when the time is up, when you put the PC to sleep (the holding process notices the clock jump and
-  exits), or on `checkin release`. `checkin disable` also releases it. `enable` takes the current mailbox content as
-  the baseline, so old presses never trigger. A press older than `every` + 15 minutes (`wake_grace` in checkin.json)
-  is dropped: if the PC was signed out or restarting, press again.
+- A hold ends when the time is up, when you put the PC to sleep (the holding process notices it, also after a clock
+  correction, and exits), or on `checkin release`. `checkin disable` also releases it. `enable` takes the current mailbox content as
+  the baseline, so old presses never trigger. A press older than 2 x `every` + 15 minutes (`wake_grace` in checkin.json; it survives one missed
+  check) is dropped, with its age taken from the ntfy server's clock (HTTP `Date`), so a wrong PC clock does not matter: if the PC was signed out or restarting, press again.
 - Other commands: `checkin status` (topic masked, task, last check, last wake), `checkin test` (publishes the wake word
   and checks once), `checkin release` (ends a hold), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
 - Privacy and security: **the topic is the secret.** Whoever has it can only wake the PC: signing in still needs

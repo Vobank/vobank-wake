@@ -31,13 +31,15 @@ class Base(unittest.TestCase):
         self.gets = []
         self.body = b""
         self.get_error = None
+        self.alive = True
         self.runs = []
         self.run_result = (0, "", "")
         for name, val in [("data_dir", lambda: self.tmp.name), ("_now", lambda: self.now),
                           ("_monotonic", lambda: self.mono), ("_sleep", self.fake_sleep),
                           ("_http_get", self.fake_get), ("_http_post", self.fake_post),
                           ("_set_execution_state", lambda f: self.states.append(f) or 1),
-                          ("_run", self.fake_run)]:
+                          ("_run", self.fake_run), ("_awake_clocks", lambda: None),
+                          ("_pid_alive", lambda pid: self.alive)]:
             p = mock.patch.object(C, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -246,14 +248,30 @@ class PollTests(Base):
 
     def test_old_wake_ignored_but_marked_seen(self):
         c = self.cfg(every=10)
-        self.body = msg("o", "wake-abcdefgh", self.now - 26 * 60).encode()
+        self.body = msg("o", "wake-abcdefgh", self.now - 36 * 60).encode()
         self.assertIsNone(C.poll_once(c))
         self.assertEqual(c["last_id"], "o")
-        self.body = msg("n", "wake-abcdefgh", self.now - 24 * 60).encode()
+        self.body = msg("n", "wake-abcdefgh", self.now - 34 * 60).encode()
         self.assertEqual(C.poll_once(c)["id"], "n")
         c2 = self.cfg(every=10, wake_grace=0)
-        self.body = msg("p", "wake-abcdefgh", self.now - 11 * 60).encode()
+        self.body = msg("p", "wake-abcdefgh", self.now - 21 * 60).encode()
         self.assertIsNone(C.poll_once(c2))
+
+    def test_fast_pc_clock_still_accepts_fresh_press(self):
+        c = self.cfg()
+        self.now += 30 * 60                       # the PC clock runs 30 min fast
+        body = C._Body(msg("f", "wake-abcdefgh", self.now - 30 * 60).encode())
+        body.date = self.now - 30 * 60 + 5        # the server's clock
+        self.body = body
+        self.assertEqual(C.poll_once(c)["id"], "f")
+        self.body = C._Body(msg("g", "wake-abcdefgh", self.now - 30 * 60 - 40 * 60).encode())
+        self.body.date = self.now - 30 * 60
+        self.assertIsNone(C.poll_once(c))
+
+    def test_http_date_parsed(self):
+        self.assertEqual(C._parse_http_date("Thu, 01 Jan 1970 00:01:00 GMT"), 60.0)
+        self.assertIsNone(C._parse_http_date("garbage"))
+        self.assertIsNone(C._parse_http_date(None))
 
     def test_baseline_time_ignores_older_messages(self):
         c = self.cfg(baseline_time=self.now - 5)
@@ -389,6 +407,43 @@ class HoldTests(Base):
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")
+
+    def test_clock_correction_is_not_sleep(self):
+        t = {"tick": 1000.0, "unb": 1000.0}
+
+        def clocks():
+            return t["tick"], t["unb"]
+
+        def sl(s):
+            self.mono += s
+            self.now += s + 3600                  # w32time fixed the wall clock by an hour
+            t["tick"] += s
+            t["unb"] += s
+        with mock.patch.object(C, "_awake_clocks", clocks), mock.patch.object(C, "_sleep", sl):
+            self.assertEqual(C.keep_awake(0.5), "done")
+
+    def test_windows_sleep_gap_detected(self):
+        t = {"tick": 1000.0, "unb": 1000.0}
+        n = []
+
+        def sl(s):
+            n.append(s)
+            self.mono += s
+            t["tick"] += s + (600 if len(n) == 2 else 0)      # the tick count kept running during sleep
+            t["unb"] += s
+        with mock.patch.object(C, "_awake_clocks", lambda: (t["tick"], t["unb"])), mock.patch.object(C, "_sleep", sl):
+            self.assertEqual(C.keep_awake(3.0), "slept")
+
+    def test_dead_holder_is_not_a_hold(self):
+        with open(C.hold_path(), "w") as f:
+            json.dump({"pid": 4242, "start": self.now - 10, "end": self.now + 1000}, f)
+        self.assertEqual(C.hold_info()["pid"], 4242)
+        self.alive = False
+        self.assertIsNone(C.hold_info())
+        self.assertFalse(C.request_release())
+        self.assertIn("last holder ended", self.cli("release")[1])
+        self.cfg()
+        self.assertIn("none (the last holder ended)", self.cli("status")[1])
 
     def test_release_stops_holder_via_stop_file(self):
         seen = {}
@@ -637,3 +692,19 @@ class DoctorTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutputEncodingTests(Base):
+    def test_cp1252_pipe_does_not_crash(self):
+        import sys
+        from vobank_wake import __main__ as M
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            rc = M.main(["checkin", "status"])
+            print("dots ⋮")
+            out.flush()
+        self.assertEqual(rc, 0)
+        self.assertIn(b"dots ?", raw.getvalue())
+        self.assertEqual(out.encoding, "cp1252")

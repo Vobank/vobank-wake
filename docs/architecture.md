@@ -118,9 +118,12 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
 - Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`). A wake older
-  than `every` + `wake_grace` (15) min is dropped but marked seen. The hold loop steps 5 s; each step checks the stop
-  file (`checkin release` / `disable` create it; no process killing) and the wall clock vs the monotonic clock (jump
-  > 90 s = the PC slept: release and exit). `checkin-hold.json` holds pid/start/end. The poll reads the answer
+  than 2 x `every` + `wake_grace` (15) min is dropped but marked seen; its age uses the poll response's HTTP `Date`
+  (PC clock if absent). The hold loop steps 5 s; each step checks the stop
+  file (`checkin release` / `disable` create it; no process killing) and sleep: Windows `GetTickCount64` minus
+  `QueryUnbiasedInterruptTime` growing > 60 s = the PC slept (immune to clock corrections; elsewhere wall vs monotonic,
+  jump > 90 s): release and exit. `hold_info` also checks the holder pid is alive (`_pid_alive`); a dead one shows
+  "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end. The poll reads the answer
   line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
   `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
 - `doctor` adds `checkin_*` checks (task + WakeToRun, Sleep-after `STANDBYIDLE` AC != 0, `UNATTENDSLEEP` if readable,

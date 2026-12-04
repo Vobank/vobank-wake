@@ -7,12 +7,13 @@ exits at once and Windows puts the PC back to sleep.  The topic and the wake wor
 can only wake the PC (Remote Desktop still needs Tailscale and the Windows password).
 
 Standard library only.  Tests replace :func:`_run`, :func:`_http_get`, :func:`_http_post`,
-:func:`_set_execution_state`, :func:`_sleep`, :func:`_monotonic` and :func:`data_dir` (the seams); they never create
+:func:`_set_execution_state`, :func:`_sleep`, :func:`_monotonic`, :func:`_awake_clocks`, :func:`_pid_alive` and :func:`data_dir` (the seams); they never create
 a real task and never reach the network.
 """
 from __future__ import annotations
 
 import argparse
+import email.utils
 import json
 import os
 import re
@@ -40,6 +41,7 @@ RESPONSE_CAP = 256 * 1024        # bytes read from the mailbox; complete lines u
 DEFAULT_GRACE = 15               # minutes added to ``every``: a wake message older than that is dropped
 HOLD_STEP = 5                    # seconds between stop-file / suspend checks while holding
 SUSPEND_JUMP = 90                # a wall-clock jump larger than this (seconds) means the PC slept
+SLEEP_GAP = 60                   # Windows: tick count minus unbiased interrupt time above this (s) = the PC slept
 NET_RETRY_SECONDS = 45           # the network may not be up right after a wake
 NET_RETRY_STEP = 5
 ACK_TEXT = "PC is awake"
@@ -121,8 +123,18 @@ class _HttpsOnly(urllib.request.HTTPRedirectHandler):
 
 
 class _Body(bytes):
-    """Complete JSON lines read so far; ``truncated`` is set when the size cap stopped the read."""
+    """Complete JSON lines read so far; ``truncated`` is set when the size cap stopped the read; ``date`` is the
+    server's HTTP ``Date`` header (epoch seconds) or None."""
     truncated = False
+    date: Optional[float] = None
+
+
+def _parse_http_date(v: Optional[str]) -> Optional[float]:
+    try:
+        d = email.utils.parsedate_to_datetime(v) if v else None
+        return d.timestamp() if d is not None and d.tzinfo is not None else None
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
 
 
 def _http_get(url: str, timeout: float = HTTP_TIMEOUT, cap: int = RESPONSE_CAP) -> bytes:
@@ -136,8 +148,10 @@ def _http_get(url: str, timeout: float = HTTP_TIMEOUT, cap: int = RESPONSE_CAP) 
     chunks: List[bytes] = []
     total = 0
     truncated = False
+    date = None
     try:
         with opener.open(req, timeout=timeout) as r:
+            date = _parse_http_date(r.headers.get("Date") if getattr(r, "headers", None) is not None else None)
             while True:
                 line = r.readline(cap + 1)
                 if not line:
@@ -151,6 +165,7 @@ def _http_get(url: str, timeout: float = HTTP_TIMEOUT, cap: int = RESPONSE_CAP) 
         raise CheckinError("mailbox unreachable: %s" % e)
     body = _Body(b"".join(chunks))
     body.truncated = truncated
+    body.date = date
     return body
 
 
@@ -174,6 +189,51 @@ def _set_execution_state(flags: int) -> int:
         return int(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))  # type: ignore[attr-defined]
     except Exception:
         return 0
+
+
+def _awake_clocks() -> Optional[Tuple[float, float]]:
+    """Windows: (GetTickCount64 incl. sleep, QueryUnbiasedInterruptTime excl. sleep), both in seconds; else None.
+    Neither is touched by clock corrections (w32time), unlike the wall clock."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        k.GetTickCount64.restype = ctypes.c_uint64
+        u = ctypes.c_uint64(0)
+        if not k.QueryUnbiasedInterruptTime(ctypes.byref(u)):
+            return None
+        return k.GetTickCount64() / 1000.0, u.value / 1e7
+    except Exception:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """Is a process with this pid running?  Unknown answers count as alive."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            k.OpenProcess.restype = ctypes.c_void_p
+            h = k.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5      # access denied: it exists
+            try:
+                code = ctypes.c_uint32(0)
+                if not k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                    return True
+                return code.value == 259                    # STILL_ACTIVE
+            finally:
+                k.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 # --------------------------------------------------------------------------- config / log
@@ -410,7 +470,8 @@ def parse_messages(body: bytes, word: str, last_id: Optional[str] = None,
 def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """One mailbox read; updates last_id/last_msg_time in ``cfg`` (caller saves); returns the wake message.
 
-    A wake older than ``every`` + ``wake_grace`` minutes is dropped (the PC was not reachable then; press again)."""
+    A wake older than 2 * ``every`` + ``wake_grace`` minutes (it survives one missed check) is dropped (the PC was not
+    reachable then; press again).  Ages are measured on the ntfy server's clock (HTTP ``Date``), else the PC's."""
     body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
     floor = [t for t in (cfg.get("last_msg_time"), cfg.get("baseline_time")) if t is not None]
     wake, newest = parse_messages(body, cfg["word"], cfg.get("last_id"), max(floor) if floor else None)
@@ -419,8 +480,9 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if newest is not None:
         cfg["last_id"], cfg["last_msg_time"] = newest["id"], newest["time"]
     if wake is not None:
-        limit = (cfg.get("every", DEFAULT_EVERY) + cfg.get("wake_grace", DEFAULT_GRACE)) * 60
-        if _now() - wake["time"] > limit:
+        limit = (2 * cfg.get("every", DEFAULT_EVERY) + cfg.get("wake_grace", DEFAULT_GRACE)) * 60
+        server_now = getattr(body, "date", None)
+        if (_now() if server_now is None else server_now) - wake["time"] > limit:
             log("ignored a wake word from %s: older than %d min (the PC was off or signed out; press again)"
                 % (_ts(wake["time"]), limit // 60))
             wake = None
@@ -453,7 +515,18 @@ def _rm(path: str) -> None:
 
 
 def hold_info() -> Optional[Dict[str, Any]]:
-    """The running hold (pid, start, end) or None; a record past its end time is stale."""
+    """The running hold (pid, start, end) or None; a record past its end time or whose holder is dead is stale."""
+    h = _hold_record()
+    return h if h is not None and _pid_alive(h["pid"]) else None
+
+
+def hold_ended() -> bool:
+    """True when a hold record is still current but its holder process is gone."""
+    h = _hold_record()
+    return h is not None and not _pid_alive(h["pid"])
+
+
+def _hold_record() -> Optional[Dict[str, Any]]:
     try:
         with open(hold_path(), encoding="utf-8") as f:
             h = json.load(f)
@@ -480,8 +553,9 @@ def request_release() -> bool:
 def keep_awake(hours: float) -> str:
     """Hold SYSTEM_REQUIRED for ``hours`` in this thread, then release it.
 
-    Returns "none", "done", "stopped" (``checkin release``) or "slept" (the wall clock jumped: the PC was put to
-    sleep on purpose, so the hold ends and the process exits)."""
+    Returns "none", "done", "stopped" (``checkin release``) or "slept" (the PC was put to sleep on purpose, so the
+    hold ends and the process exits).  Windows: tick count (counts sleep) minus unbiased interrupt time (does not)
+    grew by more than 60 s; elsewhere the wall clock outran the monotonic clock.  A clock correction is no sleep."""
     if hours <= 0:
         return "none"
     _rm(stop_path())
@@ -500,10 +574,15 @@ def keep_awake(hours: float) -> str:
             left = end - _monotonic()
             if left <= 0:
                 break
-            w0, m0 = _now(), _monotonic()
+            c0, w0, m0 = _awake_clocks(), _now(), _monotonic()
             _sleep(min(float(HOLD_STEP), left))
-            dw, dm = _now() - w0, _monotonic() - m0
-            if dw - dm > SUSPEND_JUMP or dw > HOLD_STEP + SUSPEND_JUMP:
+            c1 = _awake_clocks()
+            if c0 is not None and c1 is not None:
+                slept = (c1[0] - c0[0]) - (c1[1] - c0[1]) > SLEEP_GAP
+            else:
+                dw, dm = _now() - w0, _monotonic() - m0
+                slept = dw - dm > SUSPEND_JUMP or dw > HOLD_STEP + SUSPEND_JUMP
+            if slept:
                 reason = "slept"
                 break
             if os.path.exists(stop_path()):
@@ -693,7 +772,7 @@ def print_button(cfg: Dict[str, Any], out=None) -> None:
     except Exception as e:                      # a QR is a convenience only
         print("(QR not shown: %s)" % e, file=out)
     print("\nOn the phone: scan the code or open the link in Chrome (the page says the message was sent), then "
-          "Chrome menu ⋮ -> Add to Home screen, name it 'Turn on PC'.\n"
+          "Chrome menu (three dots) -> Add to Home screen, name it 'Turn on PC'.\n"
           "Put the PC to Sleep (not Shut down). It checks the mailbox every %s min, so wake-up takes up to that long.\n"
           "To see the PC's answer open %s/%s on the phone." % (cfg["every"], cfg["server"], cfg["topic"]), file=out)
 
@@ -785,7 +864,8 @@ def cmd_status(argv: List[str]) -> int:
     print("stay:   %s h" % cfg.get("stay", DEFAULT_STAY))
     h = hold_info()
     print("hold:   %s" % ("active, pid %s, since %s, until %s (end it: `checkin release`)"
-                          % (h["pid"], _ts(h["start"]), _ts(h["end"])) if h else "none"))
+                          % (h["pid"], _ts(h["start"]), _ts(h["end"])) if h else
+                          "none (the last holder ended)" if hold_ended() else "none"))
     print("last check: %s" % _ts(cfg.get("last_check")))
     print("last wake:  %s" % _ts(cfg.get("last_wake")))
     if cfg.get("last_error"):
@@ -798,7 +878,7 @@ def cmd_release(argv: List[str]) -> int:
     if request_release():
         print("Release requested: the holding process ends the hold within a few seconds.")
     else:
-        print("No hold is active.")
+        print("No hold is active%s." % (" (the last holder ended)" if hold_ended() else ""))
     return 0
 
 
