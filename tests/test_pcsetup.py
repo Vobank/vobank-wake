@@ -994,7 +994,7 @@ class ElevatedAndProject(Base):
                 '"-E" "-s" "-m" "vobank_wake" "setup" "--project" "C:\\My \'Proj\' & ^ <a> | b\\x" "--yes" "--for-user" "PC\\alice"')
         self.assertEqual(cmdline, want)
         self.assertNotIn("-WorkingDirectory", ps)   # an elevated cmd would ignore it
-        self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/k', '%s'"
+        self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/v:off', '/k', '%s'"
                          % want.replace("'", "''"))
         self.assertIn("O''Brien", ps)
         self.assertIn("''Proj''", ps)
@@ -1449,6 +1449,14 @@ class Round4(Base):
             self.assertIn("no longer the value this record's setup wrote", out)
             self.assertNotIn(self.entry(), (None,))   # never silently deleted
             self.assertIn(self.entry(), (OLD_RUN, '"%s" "%s"' % (DEVENV, os.path.join(self.proj, "game.sln"))))
+
+    def test_run_entry_already_at_old_value_is_done_without_warning(self):
+        for old in (OLD_RUN, None):
+            self.reg.data.pop(("HKCU", P.RUN_KEY, P.RUN_VALUE), None)
+            if old is not None:
+                self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = old
+            ops, warns = P._run_entry_undo(old, '"C:\\wrote\\x.exe" "y"')
+            self.assertEqual((ops, warns), ([], []))
 
     def test_undo_leaves_an_entry_someone_else_changed(self):
         self.call("setup", "--yes", "--project", self.proj)

@@ -155,14 +155,26 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
     p = path or config_path()
     try:
         cfg = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError("the file must hold a JSON object")
+        if not isinstance(cfg["mac"], str):
+            raise ValueError("mac must be a string")
         magic.parse_mac(cfg["mac"])
         if not isinstance(cfg["secret"], str) or len(cfg["secret"]) < 32:
             raise ValueError("secret too short")
         if "port" in cfg:
             cfg_port(cfg)
+        rp = cfg.get("rdp_port")
+        if rp is not None and (isinstance(rp, bool) or not isinstance(rp, int) or not 1 <= rp <= 65535):
+            raise ValueError("rdp_port must be an integer from 1 to 65535, got %r" % (rp,))
+        for k in ("pc_host", "broadcast", "public_host"):
+            if cfg.get(k) is not None and not isinstance(cfg[k], str):
+                raise ValueError("%s must be a string, got %r" % (k, cfg[k]))
     except FileNotFoundError:
         raise SystemExit(f"no relay config at {p}: run `python -m vobank_wake relay init --mac <PC MAC>` first")
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except KeyError as e:
+        raise SystemExit(f"relay config {p} is not usable (missing field {e}); run `relay init --force` to create a new one")
+    except (OSError, ValueError, TypeError, AttributeError) as e:
         raise SystemExit(f"relay config {p} is not usable ({e}); run `relay init --force` to create a new one")
     return cfg
 
@@ -234,7 +246,7 @@ class Relay:
             return
         key = self._stat_key()
         with self.lock:
-            if key == self._cfg_stat and key is not None:
+            if key == self._cfg_stat:
                 return
             self._cfg_stat = key
             try:
@@ -243,8 +255,12 @@ class Relay:
                 cfg = load_config(self.config_file)
                 changed = cfg["secret"] != self.secret
                 self._apply(cfg)
-            except (SystemExit, ValueError, KeyError, TypeError):
+            except (SystemExit, ValueError, KeyError, TypeError) as e:
                 self.secret = None
+                msg = "config reload failed: %s; refusing requests until it is fixed" % (
+                    e.code if isinstance(e, SystemExit) else e)
+                print(msg, file=sys.stderr)   # once per change: the stat key must differ to get here again
+                self._log_line(self.clock(), msg)
                 return
             if changed:   # a new secret starts with a clean replay memory and the just-started window
                 self.nonces.clear()
@@ -272,30 +288,31 @@ class Relay:
         except OSError:
             return False
 
-    def verify(self, method: str, path: str, headers: Any, body_sha: str, now: float) -> bool:
+    def verify(self, method: str, path: str, headers: Any, body_sha: str, now: float) -> Optional[str]:
         """Check the signature from the headers alone (autopilot-remote's `Remote.verify`): format, clock window,
-        HMAC, then each nonce once."""
+        HMAC, then each nonce once. None = accepted, else the reason: "bad", "skew", "starting" or "replay"
+        ("replay" only for a valid signature whose nonce was already used). Decided per call, no shared state."""
         ts, nonce, sig = (headers.get(h, "") or "" for h in ("X-AR-Time", "X-AR-Nonce", "X-AR-Sig"))
-        if self.secret is None or not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
-                                      and re.fullmatch(r"[0-9a-f]{64}", sig)):
-            return False
+        secret = self.secret
+        if secret is None or not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                                  and re.fullmatch(r"[0-9a-f]{64}", sig)):
+            return "bad"
         t = int(ts)
         if t < now - SIG_WINDOW or t > now + FUTURE_SKEW:
-            return False
+            return "skew"
         if t <= self.started + FUTURE_SKEW:
-            return False
-        if not hmac.compare_digest(sig, signature_h(self.secret, method, path, ts, nonce, body_sha)):
-            return False
+            return "starting"
+        if not hmac.compare_digest(sig, signature_h(secret, method, path, ts, nonce, body_sha)):
+            return "bad"
         with self.lock:
             for k in [k for k, seen in self.nonces.items() if now - seen > NONCE_KEEP]:
                 del self.nonces[k]
             if nonce in self.nonces:
-                self.replayed = nonce   # correctly signed, already used: a retry, not a pairing problem
-                return False
+                return "replay"   # correctly signed, already used: a retry, not a pairing problem
             self.nonces[nonce] = now
             while len(self.nonces) > 50_000:
                 self.nonces.popitem(last=False)
-        return True
+        return None
 
     def signed_while_starting(self, method: str, path: str, headers: Any, body_sha: str, now: float) -> bool:
         """A correctly signed request refused only because the relay has just (re)started: not a pairing problem
@@ -392,7 +409,8 @@ def make_handler(relay: Relay):
         def _authorized(self, body_sha: str) -> bool:
             now = relay.clock()
             relay.refresh()
-            if relay.verify(self.command, self.path, self.headers, body_sha, now):
+            why = relay.verify(self.command, self.path, self.headers, body_sha, now)
+            if why is None:
                 return True
             self.close_connection = True
             if relay.signed_while_starting(self.command, self.path, self.headers, body_sha, now):
@@ -400,7 +418,7 @@ def make_handler(relay: Relay):
                                   {"error": "the relay has just started; try again in a few seconds",
                                    "code": "just_started"}, {"Retry-After": str(FUTURE_SKEW + 1)}) or False
             nonce = self.headers.get("X-AR-Nonce", "") or ""
-            if nonce and getattr(relay, "replayed", None) == nonce:
+            if why == "replay":
                 reply: Dict[str, Any] = {"error": "this request was already sent once; send it again", "code": "replay"}
             else:
                 reply = {"error": "not signed with this relay's secret: pair the app again", "code": "unauthorized"}

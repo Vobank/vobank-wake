@@ -100,7 +100,7 @@ const secret = () => { try { return localStorage.getItem(KEY) || window.__secret
 
 let clockOffsetMs = 0;   // relay's clock minus the phone's, learned from a signed 401
 
-async function api(method, path, payload, tries = 0) {
+async function api(method, path, payload, tries = 0, replayRetried = false) {
   const body = payload === undefined ? '' : JSON.stringify(payload);
   const headers = ArSign.headers(secret(), method, path, body, Date.now() + clockOffsetMs);
   const init = { method, headers: Object.assign({}, headers), cache: 'no-store' };
@@ -119,6 +119,8 @@ async function api(method, path, payload, tries = 0) {
       if (Math.abs(off - clockOffsetMs) > 5000) { clockOffsetMs = off; return api(method, path, payload, tries); }
     }
   }
+  // "replay": the signature was right but that nonce was already used; sign a fresh request (new nonce/time), once.
+  if (res.status === 401 && data.code === 'replay' && !replayRetried) return api(method, path, payload, tries, true);
   // The relay has just (re)started and refuses signed requests for a few seconds: wait and sign again.
   if (res.status === 503 && data.code === 'just_started' && tries < 3) {
     const wait = Math.min(15, Math.max(3, parseInt(res.headers.get('Retry-After') || '5', 10) || 5));
@@ -132,7 +134,8 @@ async function api(method, path, payload, tries = 0) {
 
 function say(text) { $('msg').textContent = text || ''; }
 function explain(e) {
-  if (e.status === 401) return L.unauth;
+  if (e.status === 401 && e.code === 'unauthorized') return L.unauth;
+  if (e.status === 401) return L.error + (e.message ? ': ' + e.message : '');
   if (e.status === 429) return L.rate;
   if (e.code === 'just_started') return L.starting;
   if (e.code === 'fake') return L.fake;

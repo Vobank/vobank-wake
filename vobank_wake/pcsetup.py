@@ -1049,8 +1049,9 @@ def _elevated_command(args: List[str]) -> Tuple[str, str]:
 
     An elevated cmd ignores -WorkingDirectory and starts in System32, so the command changes into the plugin folder
     itself: ``cd /d "<root>" && "<python>" "-E" ... ``. Every argument is double-quoted. The PowerShell line passes
-    that text through ``Start-Process -ArgumentList '/d', '/k', '<text>'`` with every single-quote character doubled.
-    ``cmd /d /k`` (no AutoRun) keeps the new window open so the output can be read. SetupError for a value with a double quote."""
+    that text through ``Start-Process -ArgumentList '/d', '/v:off', '/k', '<text>'`` with every single-quote character doubled.
+    ``cmd /d /v:off /k`` (no AutoRun, DelayedExpansion off) keeps the new window open so the output can be read.
+    SetupError for a value with a double quote."""
     root = _package_root()
     if args and args[0] in ("doctor", "setup") and "--for-user" not in args:
         args = list(args) + ["--for-user", _current_user()]   # captured before elevation, by the caller
@@ -1058,7 +1059,7 @@ def _elevated_command(args: List[str]) -> Tuple[str, str]:
         raise SetupError("the plugin folder path cannot be put into a command line: %s" % root)
     full = [sys.executable, "-E", "-s", "-m", "vobank_wake"] + list(args)
     cmdline = 'cd /d "%s" && %s' % (root, " ".join(_winq(a) for a in full))
-    ps = "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/k', %s" % _q(cmdline)
+    ps = "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/v:off', '/k', %s" % _q(cmdline)
     return ps, cmdline
 
 
@@ -1144,6 +1145,8 @@ def _run_entry_undo(old: Any, wrote: Optional[str]) -> Tuple[List[Tuple[str, Dic
             cur = REG.get("HKCU", RUN_KEY, RUN_VALUE)
         except OSError as e:
             return [], ["skipped the logon entry: cannot read it (%s)" % e]
+        if cur == old:
+            return [], []   # a retry after a partial failure: this step is already done
         if cur != wrote:
             return [], ["left the logon entry %s as it is: it is no longer the value this record's setup wrote "
                         "(now: %s); another setup or undo changed it" % (RUN_VALUE, cur if cur is not None else "missing")]

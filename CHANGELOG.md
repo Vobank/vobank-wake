@@ -28,7 +28,7 @@ First version.
 - The elevated command printed for non-admin runs changes into the plugin folder itself (an elevated cmd ignores
   `-WorkingDirectory` and starts in System32): `cd /d "<root>" && "<python>" "-E" ...` with every argument
   double-quoted (paths with `&`, spaces, apostrophes are safe; a `"` or `%` in a path is refused), as a
-  `Start-Process -Verb RunAs ... -ArgumentList '/d', '/k', '...'` line and as a manual cmd line; a relative `--project` is resolved against the caller's folder
+  `Start-Process -Verb RunAs ... -ArgumentList '/d', '/v:off', '/k', '...'` line and as a manual cmd line; a relative `--project` is resolved against the caller's folder
   (`VOBANK_WAKE_CWD`, set by both launchers) and must exist.
 - Relay: binds only to Tailscale (100.64.0.0/10) or loopback without `--lan`; finds the Tailscale address without the
   CLI (Termux) and accepts it only when 100.100.100.100:53 answers a TCP connect within 1 s (not a carrier CGNAT

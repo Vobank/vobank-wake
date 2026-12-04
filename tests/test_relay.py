@@ -146,6 +146,46 @@ class Endpoints(ServerCase):
             c.close()
             self.assertEqual(r.status, want)
 
+    def _raw(self, h):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("GET", "/api/status", headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, json.loads(data) if data else {}
+
+    def test_replay_reasons_are_per_request(self):
+        good = sign_headers("GET", "/api/status", ts=int(self.now))
+        self.assertEqual(self._raw(good)[0], 200)
+        st, j = self._raw(good)   # valid signature, used nonce
+        self.assertEqual((st, j["code"]), (401, "replay"))
+        # forged signature carrying the used nonce: not a replay
+        forged = sign_headers("GET", "/api/status", ts=int(self.now), nonce=good["X-AR-Nonce"],
+                              secret="wrong-" + "x" * 40)
+        st, j = self._raw(forged)
+        self.assertEqual((st, j["code"]), (401, "unauthorized"))
+        # direct: reasons come back per call
+        hh = sign_headers("GET", "/api/status", ts=int(self.now))
+        self.assertIsNone(self.relay.verify("GET", "/api/status", hh, relay.EMPTY_SHA, self.now))
+        self.assertEqual(self.relay.verify("GET", "/api/status", hh, relay.EMPTY_SHA, self.now), "replay")
+        self.assertEqual(self.relay.verify("GET", "/api/status", forged, relay.EMPTY_SHA, self.now), "bad")
+        self.assertFalse(hasattr(self.relay, "replayed"))
+
+    def test_parallel_requests_do_not_mix_reasons(self):
+        used = sign_headers("GET", "/api/status", ts=int(self.now))
+        self.assertEqual(self._raw(used)[0], 200)
+        bad = sign_headers("GET", "/api/status", ts=int(self.now), secret="wrong-" + "x" * 40)
+        out = []
+
+        def go(h, want):
+            for _ in range(10):
+                out.append((want, self._raw(h)[1].get("code")))
+        ts = [threading.Thread(target=go, args=(used, "replay")), threading.Thread(target=go, args=(bad, "unauthorized"))]
+        [t.start() for t in ts]
+        [t.join(10) for t in ts]
+        self.assertEqual(len(out), 20)
+        self.assertTrue(all(w == c for w, c in out), out)
+
     def test_skew(self):
         self.assertEqual(self.call("GET", "/api/status")[0], 200)   # in-window baseline
         h_old = sign_headers("GET", "/api/status", ts=int(self.now) - relay.SIG_WINDOW - 5)
@@ -782,6 +822,37 @@ class Round9(ServerCase):
         self.assertEqual(self.call("GET", "/api/status", secret=after["secret"])[0], 200)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_load_config_validates_fields(self):
+        path = Path(self.tmp.name) / "v.json"
+        for k, bad in (("rdp_port", "x"), ("rdp_port", 0), ("rdp_port", 70000), ("rdp_port", True), ("mac", 5),
+                       ("pc_host", 5), ("broadcast", []), ("public_host", 1), ("port", "abc")):
+            self._full(path)
+            d = json.loads(path.read_text())
+            d[k] = bad
+            path.write_text(json.dumps(d), encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm:
+                relay.load_config(path)
+            self.assertIn("not usable", str(cm.exception.code), (k, bad))
+        path.write_text("[1]", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            relay.load_config(path)
+
+    def test_reload_failure_logged_once_per_change(self):
+        import contextlib
+        import io
+        path = Path(self.tmp.name) / "l.json"
+        self._full(path)
+        self.relay.config_file = path
+        self.relay._cfg_stat = self.relay._stat_key()
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), rdp_port="x")), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for _ in range(3):
+                self.assertEqual(self.call("GET", "/api/status")[0], 401)
+        self.assertEqual(err.getvalue().count("config reload failed:"), 1)
+        self.assertIn("refusing requests until it is fixed", err.getvalue())
+        self.assertEqual((Path(self.tmp.name) / "wake.log").read_text().count("config reload failed:"), 1)
 
     def test_rotate_clears_wake_history(self):
         path = Path(self.tmp.name) / "w.json"
