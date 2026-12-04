@@ -26,7 +26,7 @@ First version.
 - The elevated command printed for non-admin runs changes into the plugin folder itself (an elevated cmd ignores
   `-WorkingDirectory` and starts in System32): `cd /d "<root>" && "<python>" "-E" ...` with every argument
   double-quoted (paths with `&`, spaces, apostrophes are safe; a `"` or `%` in a path is refused), as a
-  `Start-Process -Verb RunAs ... -ArgumentList '/k', '...'` line and as a manual cmd line; a relative `--project` is resolved against the caller's folder
+  `Start-Process -Verb RunAs ... -ArgumentList '/d', '/k', '...'` line and as a manual cmd line; a relative `--project` is resolved against the caller's folder
   (`VOBANK_WAKE_CWD`, set by both launchers) and must exist.
 - Relay: binds only to Tailscale (100.64.0.0/10) or loopback without `--lan`; finds the Tailscale address without the
   CLI (Termux) and accepts it only when 100.100.100.100:53 answers a TCP connect within 1 s (not a carrier CGNAT
@@ -34,4 +34,18 @@ First version.
   retries; the first wake packet is sent before replying (502 `{"sent": false}` on failure, failures logged); at most
   32 connections, 12 per client address (extra ones wait 2 s for a slot), a 5 s read timeout and a 10 s overall deadline per connection (slowloris).
 - `undo` restores every value it recorded; skipped or unknown steps are named in its output. Setup refuses to run over an unreadable or invalid undo record instead of overwriting it.
+- Setup refuses the Remote Desktop step while another enabled inbound rule can let 3389 in from outside Tailscale
+  (not our rule, not bound to the Tailscale adapter or to Tailscale local addresses, not remote-limited to Tailscale);
+  it prints each rule with the exact `Disable-NetFirewallRule` / `Set-NetFirewallRule -RemoteAddress` command; the other
+  steps still run. The audit reads the LocalAddress filter (Tailscale's own `Tailscale-In` is fine) and a rule with
+  Program `System` no longer counts (it cannot reach the svchost/TermService listener). `tools/dump-firewall.ps1`
+  dumps the audited fields (read-only, ActiveStore) to a JSON file for use as a fixture.
+- The undo record is merged per value (registry value, adapter, device, firewall rule): the first known value wins,
+  an `unknown` one is replaced by a later known one, new items are added; undo restores per item. The merged record
+  is validated before it is written. The logon-entry allowlist accepts exactly what setup writes (bare `code`,
+  `code.cmd`); a value equal to ours is treated as ours (undo deletes it), any other value that cannot be restored is
+  recorded as unknown and left alone instead of making setup refuse.
+- Setup prints which account gets the sign-in entry and skips it when the elevated account differs from the one in
+  `VOBANK_WAKE_USER` (set by the launchers); `setup --project P --logon-only` / `undo --logon-only` need no
+  administrator and keep their undo record in HKCU.
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

@@ -216,9 +216,9 @@ class SetupTests(Base):
         self.assertTrue(seen and all(seen))
         doc = self.read_undo()
         self.assertEqual(doc["steps"]["fast_startup"]["HiberbootEnabled"], 1)
-        self.assertEqual(doc["steps"]["wake_magic"], {"adapter": "Ethernet 2", "value": "Disabled"})
+        self.assertEqual(doc["steps"]["wake_magic"], {"adapters": {"Ethernet 2": "Disabled"}})
         self.assertEqual(doc["steps"]["rdp"], {"fDenyTSConnections": 1, "UserAuthentication": 0})
-        self.assertEqual(doc["steps"]["fw_stock"]["rules"][0]["profile"], "Any")
+        self.assertEqual(doc["steps"]["fw_stock"]["rules"]["RemoteDesktop-UserMode-In-TCP"]["profile"], "Any")
         self.assertEqual(order[0][:2], (P.UNDO_KEY, P.UNDO_VALUE))   # first write of all: the record
         self.assertIsInstance(order[0][2], str)
 
@@ -348,7 +348,7 @@ class UndoTests(Base):
     def test_undo_with_one_stale_step_restores_the_rest_and_exits_1(self):
         self.call("setup", "--yes", "--project", self.proj)
         rec = self.read_undo()
-        rec["steps"]["wake_magic"]["adapter"] = "Renamed Adapter 7"   # the card was renamed since setup
+        rec["steps"]["wake_magic"]["adapters"] = {"Renamed Adapter 7": "Disabled"}   # the card was renamed since setup
         self.write_undo(rec)
         before = len(self.sys.changes)
         rc, out = self.call("undo")
@@ -494,12 +494,18 @@ class FirewallTests(Base):
         self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="TermService")), P.YES)
         self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="termservice")), P.YES)
         self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="Ssdpsrv")), P.NO)
-        self.assertEqual(P.reach(R(Program="System")), P.YES)
+        self.assertEqual(P.reach(R(Program="System")), P.NO)   # System is not the TermService listener
         self.assertEqual(P.reach(R(Program="Any", Service="TermService")), P.YES)
         self.assertEqual(P.reach(R(Program="Any", Service="dhcp")), P.NO)
         # a port Any rule reaches RDP unless a specific other program/service ties it down
         self.assertEqual(P.reach(R(LocalPort="Any")), P.YES)
-        self.assertEqual(P.reach(R(LocalPort="Any", Program="System")), P.YES)
+        self.assertEqual(P.reach(R(LocalPort="Any", Program="System")), P.NO)
+        # a rule that only listens on Tailscale addresses of this PC (Tailscale-In) is fine
+        for la in ("100.101.102.103", "100.64.0.0/10", "100.64.0.1,100.100.0.5", "fd7a:115c:a1e0::/48",
+                   "100.64.0.0/255.192.0.0"):
+            self.assertEqual(P.reach(R(LocalAddress=la)), P.NO, la)
+        for la in ("Any", "", "192.168.0.5", "100.101.102.103,192.168.0.5", "100.128.0.1"):
+            self.assertEqual(P.reach(R(LocalAddress=la)), P.YES, la)
         self.assertEqual(P.reach(R(LocalPort="Any", Service="TermService")), P.YES)
         self.assertEqual(P.reach(R(LocalPort="Any", Service="dhcp")), P.NO)
         # explicit port forms
@@ -712,28 +718,28 @@ class InjectionAndUndoTrust(Base):
         self.assertTrue(self.undo_exists())
 
     def test_refuses_tampered_values(self):
-        self.refuses(self.good(wake_magic={"adapter": "Ethernet 2", "value": "Enabled; calc"}), "unexpected value")
-        self.refuses(self.good(wake_magic={"adapter": "Nope 9", "value": "Disabled"}), "does not exist")
-        self.refuses(self.good(wake_magic={"adapter": self.PAYLOAD, "value": "Disabled"}), "does not exist")
-        self.refuses(self.good(wake_device={"device": "Evil", "armed": False}), "not a network adapter")
-        self.refuses(self.good(wake_device={"device": DESC, "armed": "yes"}), "true or false")
+        self.refuses(self.good(wake_magic={"adapters": {"Ethernet 2": "Enabled; calc"}}), "unexpected value")
+        self.refuses(self.good(wake_magic={"adapters": {"Nope 9": "Disabled"}}), "does not exist")
+        self.refuses(self.good(wake_magic={"adapters": {self.PAYLOAD: "Disabled"}}), "does not exist")
+        self.refuses(self.good(wake_device={"devices": {"Evil": False}}), "not a network adapter")
+        self.refuses(self.good(wake_device={"devices": {DESC: "yes"}}), "true or false")
         self.refuses(self.good(fast_startup={"HiberbootEnabled": 7}), "0 or 1")
         self.refuses(self.good(fast_startup={"HiberbootEnabled": True}), "0 or 1")
         self.refuses(self.good(rdp={"fDenyTSConnections": 0, "UserAuthentication": "1"}), "UserAuthentication")
-        self.refuses(self.good(fw_stock={"rules": [{"name": "x'; calc; '", "profile": "Any", "enabled": True}]}),
+        self.refuses(self.good(fw_stock={"rules": {"x'; calc; '": {"profile": "Any", "enabled": True}}}),
                      "bad rule entry")
-        self.refuses(self.good(fw_stock={"rules": [{"name": "RemoteDesktop-UserMode-In-TCP", "profile": "Any;calc",
-                                                    "enabled": True}]}), "bad rule entry")
-        self.refuses(self.good(fw_stock={"rules": [{"name": "RemoteDesktop-UserMode-In-TCP", "profile": "Any",
-                                                    "enabled": 1}]}), "bad rule entry")
+        self.refuses(self.good(fw_stock={"rules": {"RemoteDesktop-UserMode-In-TCP": {"profile": "Any;calc",
+                                                    "enabled": True}}}), "bad rule entry")
+        self.refuses(self.good(fw_stock={"rules": {"RemoteDesktop-UserMode-In-TCP": {"profile": "Any",
+                                                    "enabled": 1}}}), "bad rule entry")
         self.refuses(self.good(run_entry={"value": "powershell -c calc"}), "logon entry")
         self.refuses(self.good(mystery={}), "unknown step")
         self.refuses({"version": 2, "steps": {}}, "version 1")
 
     def test_valid_profiles_accepted(self):
         for prof in ("Any", "Domain,Private", "Public", "Domain,Private,Public"):
-            doc = self.good(fw_stock={"rules": [{"name": "RemoteDesktop-UserMode-In-UDP", "profile": prof,
-                                                 "enabled": True}]})
+            doc = self.good(fw_stock={"rules": {"RemoteDesktop-UserMode-In-UDP": {"profile": prof,
+                                                 "enabled": True}}})
             self.assertEqual(P.validate_undo(doc, None), [], prof)
 
     def test_record_is_a_reg_sz_json_value_under_hklm_written_before_any_change(self):
@@ -829,7 +835,7 @@ class UnknownValues(Base):
             rc, out = self.call("setup", "--yes")
         self.assertIn("could not read the wake setting", out)
         self.assertFalse([c for c in self.sys.changes if "Set-NetAdapterPowerManagement" in c[-1]])
-        self.assertEqual(self.read_undo()["steps"]["wake_magic"]["value"], P.UNKNOWN)
+        self.assertEqual(self.read_undo()["steps"]["wake_magic"]["adapters"], {"Ethernet 2": P.UNKNOWN})
 
     def test_unreadable_wake_armed_list_is_not_changed(self):
         def failing(argv):
@@ -839,12 +845,12 @@ class UnknownValues(Base):
         with mock.patch.object(P, "_run", failing):
             self.call("setup", "--yes")
         self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
-        self.assertEqual(self.read_undo()["steps"]["wake_device"]["armed"], P.UNKNOWN)
+        self.assertEqual(self.read_undo()["steps"]["wake_device"]["devices"], {DESC: P.UNKNOWN})
 
     def test_undo_skips_unknown_and_unsupported_with_warning(self):
         doc = {"version": 1, "steps": {
-            "wake_magic": {"adapter": "Ethernet 2", "value": "Unsupported"},
-            "wake_device": {"device": DESC, "armed": P.UNKNOWN},
+            "wake_magic": {"adapters": {"Ethernet 2": "Unsupported"}},
+            "wake_device": {"devices": {DESC: P.UNKNOWN}},
             "fast_startup": {"HiberbootEnabled": P.UNKNOWN},
             "rdp": {"fDenyTSConnections": P.UNKNOWN, "UserAuthentication": 0},
             "run_entry": {"value": P.UNKNOWN}}}
@@ -954,3 +960,141 @@ class HelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round4(Base):
+    def rule(self, **kw):
+        r = {"Name": "x", "Display": "x", "Profile": "Any", "Protocol": "TCP", "LocalPort": "3389",
+             "Remote": "Any", "LocalAddress": "Any", "Program": "Any", "Service": "Any", "Interface": "Any"}
+        r.update(kw)
+        return r
+
+    def plan_ids(self, project=None):
+        steps, warns = P.build_plan(project, "vs")
+        return [s["id"] for s in steps], warns
+
+    def test_foreign_allow_rdp_rule_refuses_the_rdp_step_only(self):
+        self.sys.rules.append(self.rule(Name="AllowRDP", Display="Allow RDP"))
+        ids, warns = self.plan_ids()
+        self.assertNotIn("rdp", ids)
+        self.assertIn("fast_startup", ids)
+        self.assertIn("fw_rule", ids)
+        text = "\n".join(warns)
+        self.assertIn(P.REFUSED, text)
+        self.assertIn("Allow RDP", text)
+        self.assertIn("Disable-NetFirewallRule -Name 'AllowRDP'", text)
+        self.assertIn("Set-NetFirewallRule -Name 'AllowRDP' -RemoteAddress 100.64.0.0/10", text)
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # RDP stays off
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 0)   # the rest ran
+
+    def test_rule_bound_to_tailscale_does_not_refuse(self):
+        self.sys.rules.append(self.rule(Name="TS", Interface="Tailscale"))
+        self.sys.rules.append(self.rule(Name="TS-In", LocalAddress="100.101.102.103"))
+        self.assertIn("rdp", self.plan_ids()[0])
+
+    def test_dump_script_reads_what_the_audit_reads(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "tools", "dump-firewall.ps1")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("ActiveStore", text)
+        self.assertNotRegex(text, r"(?i)\b(Set|New|Remove|Enable|Disable)-NetFirewall")
+        for field in ("Name", "Display", "Profile", "Owner", "Package", "Protocol", "LocalPort", "Remote",
+                      "LocalAddress", "Program", "Service", "Interface", "HasPort", "HasApp", "HasSvc"):
+            self.assertIn(field + " =", text.replace("  ", " "), field)
+            self.assertIn(field + "=", P.FIREWALL_PS)
+
+    def test_merge_is_per_value(self):
+        ex = {"Ethernet 2": "Disabled"}
+        P.save_undo([{"id": "rdp", "old": {"fDenyTSConnections": P.UNKNOWN, "UserAuthentication": 0}},
+                     {"id": "wake_magic", "old": {"adapters": ex}}])
+        P.save_undo([{"id": "rdp", "old": {"fDenyTSConnections": 1, "UserAuthentication": 1}},
+                     {"id": "wake_magic", "old": {"adapters": {"Ethernet 3": "Enabled", "Ethernet 2": "Enabled"}}},
+                     {"id": "fw_stock", "old": {"rules": {"RemoteDesktop-A": {"profile": "Any", "enabled": True}}}}])
+        P.save_undo([{"id": "rdp", "old": {"fDenyTSConnections": P.UNKNOWN, "UserAuthentication": 1}},
+                     {"id": "fw_stock", "old": {"rules": {"RemoteDesktop-B": {"profile": "Public", "enabled": True}}}}])
+        st = self.read_undo()["steps"]
+        self.assertEqual(st["rdp"], {"fDenyTSConnections": 1, "UserAuthentication": 0})
+        self.assertEqual(st["wake_magic"]["adapters"], {"Ethernet 2": "Disabled", "Ethernet 3": "Enabled"})
+        self.assertEqual(sorted(st["fw_stock"]["rules"]), ["RemoteDesktop-A", "RemoteDesktop-B"])
+
+    def test_undo_restores_per_item(self):
+        self.write_undo({"version": 1, "steps": {"wake_magic": {"adapters": {"Ethernet 2": "Disabled"}},
+                                                 "rdp": {"fDenyTSConnections": 1, "UserAuthentication": P.UNKNOWN}}})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.sys.wol, "Disabled")
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)
+        self.assertEqual(self.reg.data[("HKLM", P.RDP_TCP_KEY, "UserAuthentication")], 0)   # unknown: untouched
+
+    def test_save_undo_refuses_an_invalid_merged_record(self):
+        with self.assertRaises(P.SetupError):
+            P.save_undo([{"id": "wake_magic", "old": {"adapters": {"Eth\nx": "Disabled"}}}])
+        self.assertFalse(self.undo_exists())
+
+    def test_run_value_regex_accepts_what_setup_writes(self):
+        for v in ('"code" "C:\\proj"', r'"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd" "C:\p"',
+                  r'"C:\VS\devenv.exe" "C:\p\a.sln"'):
+            self.assertTrue(P.RUN_VALUE_RE.fullmatch(v), v)
+        self.assertFalse(P.RUN_VALUE_RE.fullmatch("powershell -c calc"))
+
+    def test_code_editor_with_bare_command_does_not_break_later_setups(self):
+        with mock.patch.object(P, "find_code", lambda: "code"):
+            self.assertEqual(self.call("setup", "--yes", "--project", self.proj, "--editor", "code")[0], 0)
+            self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], '"code" "%s"' % self.proj)
+            self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")] = 1   # something to do again
+            rc, out = self.call("setup", "--yes", "--project", self.proj, "--editor", "code")
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.call("undo")[0], 0)
+        self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)   # ours: undo deletes it
+
+    def test_unrestorable_existing_logon_value_is_left_alone_and_recorded_unknown(self):
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = "powershell -c calc"
+        rc, out = self.call("setup", "--yes", "--project", self.proj)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], "powershell -c calc")
+        self.assertEqual(self.read_undo()["steps"]["run_entry"], {"value": P.UNKNOWN})
+        self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")] = 1
+        self.assertEqual(self.call("setup", "--yes", "--project", self.proj)[0], 0)   # later setups still work
+
+    def test_setup_says_which_account_gets_the_sign_in_entry(self):
+        with mock.patch.object(P, "_current_user", lambda: "alice"):
+            rc, out = self.call("setup", "--dry-run", "--project", self.proj)
+        self.assertIn("sign-in entry is written for the account alice", out)
+
+    def test_other_elevated_account_skips_the_sign_in_entry(self):
+        with mock.patch.object(P, "_current_user", lambda: "admin2"), \
+                mock.patch.dict(os.environ, {P.USER_ENV: "alice"}):
+            rc, out = self.call("setup", "--yes", "--project", self.proj)
+        self.assertEqual(rc, 1)
+        self.assertIn("--logon-only", out)
+        self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 0)   # the rest ran
+        with mock.patch.object(P, "_current_user", lambda: "Alice"), \
+                mock.patch.dict(os.environ, {P.USER_ENV: "alice"}):   # same account (case-insensitive)
+            self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")] = 1
+            self.assertEqual(self.call("setup", "--yes", "--project", self.proj)[0], 0)
+        self.assertIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
+
+    def test_logon_only_needs_no_admin_and_uses_hkcu(self):
+        self.admin = False
+        rc, out = self.call("setup", "--logon-only", "--yes", "--project", self.proj)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("devenv.exe", self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)])
+        self.assertEqual([w for w in self.reg.writes if w[1] == "HKLM"], [])
+        self.assertEqual(self.sys.changes, [])
+        rec = json.loads(self.reg.data[("HKCU", P.UNDO_KEY, P.UNDO_VALUE)])
+        self.assertEqual(rec["steps"], {"run_entry": {"value": None}})
+        rc, out = self.call("undo", "--logon-only")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
+        self.assertEqual(self.sys.changes, [])
+        self.assertEqual(self.call("setup", "--logon-only", "--yes")[0], 1)   # needs --project
+
+    def test_launchers_export_the_user(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "launcher")
+        for name, cd in (("vobank-wake", 'cd "$here"'), ("vobank-wake.cmd", "cd /d")):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertLess(text.index("VOBANK_WAKE_USER"), text.index(cd), name)

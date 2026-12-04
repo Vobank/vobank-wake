@@ -7,6 +7,7 @@ rem Python runs with -E -s: PYTHON* variables (PYTHONPATH, PYTHONSTARTUP, ...), 
 rem .claude/settings.json can inject, and the user site-packages are ignored; "-m" finds the package in the
 rem plugin folder (the working directory).
 rem The caller's folder is passed on as VOBANK_WAKE_CWD, so a relative --project is resolved against it.
+set "VOBANK_WAKE_USER=%USERNAME%"
 set "VOBANK_WAKE_CWD=%CD%"
 cd /d "%~dp0.." || exit /b 1
 where py >nul 2>nul || goto python
