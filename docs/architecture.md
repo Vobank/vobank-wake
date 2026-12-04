@@ -135,6 +135,12 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end/ctime (a dead holder's record is removed when noticed). The poll reads the answer
   line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
   `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
+- `disabled` (bool in `checkin.json`): `disable` (without `--forget`) deletes the task and sets it; `enable` clears it;
+  `run` logs "disabled" and exits 0 (a poll in progress does not hold); `test` refuses (exit 2, publishes nothing);
+  `status` shows "disabled (run `checkin enable` ...)"; `doctor` reports "ok: disabled by the user" instead of a missing-task FAIL.
+  `save_config` writes a unique temp file (`checkin.json.<pid>.<random>.tmp`, same folder, atomic `os.replace`), removes
+  it on failure and raises `CheckinError`; at a hold's end (retry once after 1 s) and in `test` a failed save is logged
+  ("could not move the floor: ...") and does not crash.
 - `doctor` adds `checkin_*` checks (task + WakeToRun, Sleep-after `STANDBYIDLE` AC != 0, `UNATTENDSLEEP` if readable,
   `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
   `powercfg /a` has S3 or S0 low power idle, hibernate-after on AC) when check-in is configured or with `--checkin`.

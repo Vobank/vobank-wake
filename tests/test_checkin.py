@@ -815,6 +815,83 @@ class StatusDisableTests(Base):
         self.assertEqual(self.cli("disable")[0], 0)
         self.assertNotIn(C.schtasks_delete_argv(), self.runs)
 
+    def test_status_and_doctor_respect_disabled(self):
+        self.cfg(disabled=True)
+        self.run_result = (1, "", "no task")
+        self.assertIn("disabled (run `checkin enable` to turn it back on)", self.cli("status")[1])
+        c = C.doctor_checks(self.fake_run, force=True)
+        self.assertEqual([(x["id"], x["status"]) for x in c], [("checkin_task", "ok")])
+        self.assertIn("disabled by the user", c[0]["what"])
+
+    def test_test_refuses_when_disabled(self):
+        self.cfg(disabled=True)
+        rc, out, err = self.cli("test")
+        self.assertEqual(rc, 2)
+        self.assertIn("check-in is disabled; run `checkin enable`", err)
+        self.assertEqual(self.posts, [])
+
+    def test_test_survives_a_failing_save(self):
+        self.cfg()
+        real = C.save_config
+
+        def failing(cfg):
+            raise C.CheckinError("locked")
+        with mock.patch.object(C, "run_check", return_value="nothing"), \
+                mock.patch.object(C, "save_config", failing):
+            rc, out, err = self.cli("test")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED", err)
+        with open(os.path.join(self.tmp.name, "checkin.log"), encoding="utf-8") as f:
+            self.assertIn("could not move the floor: locked", f.read())
+
+    def test_hold_end_retries_once_then_logs(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        real = C.save_config
+        state = {"held": False, "fails": 0}
+
+        def hold(h):
+            state["held"] = True
+            return "done"
+
+        def flaky(cfg):
+            if state["held"]:
+                state["fails"] += 1
+                raise C.CheckinError("locked")
+            return real(cfg)
+        with mock.patch.object(C, "keep_awake", hold), mock.patch.object(C, "save_config", flaky):
+            self.assertEqual(C.run_check(c), "woke")
+        self.assertEqual(state["fails"], 2)
+        self.assertIn(1, self.sleeps)
+        with open(os.path.join(self.tmp.name, "checkin.log"), encoding="utf-8") as f:
+            self.assertIn("could not move the floor: locked", f.read())
+
+    def test_concurrent_saves_do_not_collide(self):
+        import threading
+        c = self.cfg()
+        errs = []
+
+        def work(n):
+            try:
+                for i in range(25):
+                    C.save_config(dict(c, every=10 + n))
+            except Exception as e:   # noqa
+                errs.append(e)
+        ts = [threading.Thread(target=work, args=(n,)) for n in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errs, [])
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")], [])
+
+    def test_failed_save_removes_its_temp_file(self):
+        c = self.cfg()
+        with mock.patch.object(C.os, "replace", side_effect=PermissionError(5, "denied")):
+            with self.assertRaises(C.CheckinError):
+                C.save_config(c)
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")], [])
+
     def test_damaged_config(self):
         with open(C.config_path(), "w") as f:
             f.write("{}")

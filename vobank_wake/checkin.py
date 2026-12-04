@@ -355,20 +355,30 @@ def load_config() -> Optional[Dict[str, Any]]:
 
 def save_config(cfg: Dict[str, Any]) -> None:
     os.makedirs(data_dir(), exist_ok=True)
-    tmp = config_path() + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(cfg, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())   # a power cut right after a check must not leave an empty file
-    for attempt in range(20):   # Windows refuses the rename while another process has the file open (status, test)
+    # a unique name per save (two processes or threads must not share one temp file), in the same folder so that
+    # os.replace stays atomic on one volume
+    tmp = "%s.%d.%s.tmp" % (config_path(), os.getpid(), os.urandom(4).hex())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())   # a power cut right after a check must not leave an empty file
+        for attempt in range(20):   # Windows refuses the rename while another process has the file open (status, test)
+            try:
+                os.replace(tmp, config_path())
+                return
+            except PermissionError as e:
+                if attempt == 19:
+                    log("could not save %s: %s" % (config_path(), e))
+                    raise CheckinError("could not save %s: %s" % (config_path(), e))
+                _sleep(0.1)
+    except OSError as e:
+        raise CheckinError("could not save %s: %s" % (config_path(), e))
+    finally:
         try:
-            os.replace(tmp, config_path())
-            return
-        except PermissionError as e:
-            if attempt == 19:
-                log("could not save %s: %s" % (config_path(), e))
-                raise CheckinError("could not save %s: %s" % (config_path(), e))
-            _sleep(0.1)
+            os.remove(tmp)   # still there only after a failure (a successful replace moved it)
+        except OSError:
+            pass
 
 
 POLL_FIELDS = ("last_id", "last_msg_time", "last_check", "last_error", "last_wake", "clock_offset", "baseline_time",
@@ -814,14 +824,21 @@ def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
     if reason != "none":
         # presses made while the PC was already awake are not new wakes: the floor moves to the end of the hold, on
         # the server's clock (poll time + awake time since), so a sleep or release is not undone at the next check
-        fresh = load_config()
-        if fresh is not None:   # None: disabled with --forget during the hold; never write the old secret back
-            if LAST_POLL is not None and LAST_HOLD_END is not None:
-                fresh["baseline_time"] = int(LAST_POLL[0] + (LAST_HOLD_END - LAST_POLL[1]))
-                fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
-            else:
-                fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0))
-            save_config(fresh)
+        try:
+            fresh = load_config()
+            if fresh is not None:   # None: disabled with --forget during the hold; never write the old secret back
+                if LAST_POLL is not None and LAST_HOLD_END is not None:
+                    fresh["baseline_time"] = int(LAST_POLL[0] + (LAST_HOLD_END - LAST_POLL[1]))
+                    fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
+                else:
+                    fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0))
+                try:
+                    save_config(fresh)
+                except CheckinError:
+                    _sleep(1)   # a brief lock (antivirus, status); the hold has ended either way
+                    save_config(fresh)
+        except CheckinError as e:
+            log("could not move the floor: %s" % e)
     log({"done": "stay period over", "none": "no hold requested",
          "stopped": "hold released by `checkin release`",
          "slept": "the PC went to sleep; hold released"}.get(reason, reason))
@@ -866,6 +883,8 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
     if cfg is None and not force:
         return []
     out: List[Dict[str, Any]] = []
+    if cfg is not None and cfg.get("disabled"):
+        return [_chk("checkin_task", "ok", "check-in is disabled by the user (`checkin enable` turns it back on)")]
     present, wake, minutes = task_info(run)
     if present:
         cmd, wd = task_paths(run)
@@ -1083,8 +1102,11 @@ def cmd_status(argv: List[str]) -> int:
         return 0
     print("server: %s" % cfg["server"])
     print("topic:  %s (masked)" % mask(cfg["topic"]))
-    print("task:   %s" % (("present, every %s min, wakes the PC: %s" % (minutes or "?", "yes" if wake else "NO"))
-                          if present else "absent (run `checkin enable`)"))
+    if cfg.get("disabled"):
+        print("task:   disabled (run `checkin enable` to turn it back on)")
+    else:
+        print("task:   %s" % (("present, every %s min, wakes the PC: %s" % (minutes or "?", "yes" if wake else "NO"))
+                              if present else "absent (run `checkin enable`)"))
     print("stay:   %s h" % cfg.get("stay", DEFAULT_STAY))
     h = hold_info()
     print("hold:   %s" % ("active, pid %s, since %s, until %s (end it: `checkin release`)"
@@ -1150,6 +1172,8 @@ def cmd_test(argv: List[str]) -> int:
         cfg = load_config()
         if cfg is None:
             raise CheckinError("check-in is not set up; run `checkin enable`")
+        if cfg.get("disabled"):
+            raise CheckinError("check-in is disabled; run `checkin enable`")
         publish(cfg, cfg["word"])
     except CheckinError as e:
         print("error: %s" % e, file=sys.stderr)
@@ -1161,15 +1185,19 @@ def cmd_test(argv: List[str]) -> int:
         return 0
     # the test's own wake word may still be in the mailbox: move the floor past it, so the next scheduled check does
     # not hold the PC awake for a press nobody made
-    fresh = load_config()
-    if fresh is not None:
-        if fresh.get("baseline_source") == "pc":
-            # a PC-clock baseline is re-based by the first good poll (offset added there, minus 60 s): stay on the PC
-            # clock here and keep 60 s of margin, so the test's own word stays below the floor
-            fresh["baseline_time"] = int(_now()) + 61
-        else:
-            fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
-        save_config(fresh)
+    try:
+        fresh = load_config()
+        if fresh is not None:
+            if fresh.get("baseline_source") == "pc":
+                # a PC-clock baseline is re-based by the first good poll (offset added there, minus 60 s): stay on the PC
+                # clock here and keep 60 s of margin, so the test's own word stays below the floor
+                fresh["baseline_time"] = int(_now()) + 61
+            else:
+                fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
+            save_config(fresh)
+    except CheckinError as e:
+        log("could not move the floor: %s" % e)
+        print("warning: could not move the floor past the test message: %s" % e, file=sys.stderr)
     print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
           file=sys.stderr)
     return 1
