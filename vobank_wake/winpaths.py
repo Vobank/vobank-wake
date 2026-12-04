@@ -109,16 +109,37 @@ def vscode_candidates(local_appdata: Optional[str] = None) -> list:
     return out
 
 
+# Variables a child may inherit as they are: names and identities, never anything that decides which code loads.
+_KEEP = ("USERNAME", "USERDOMAIN", "USERPROFILE", "COMPUTERNAME", "SystemDrive", "PROCESSOR_ARCHITECTURE",
+         "PROCESSOR_ARCHITEW6432", "NUMBER_OF_PROCESSORS", "OS", "LOCALAPPDATA", "APPDATA", "ProgramData",
+         "PUBLIC", "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH")
+
+
 def clean_env() -> Dict[str, str]:
-    """Environment for child processes: the inherited one with the variables that decide where Windows programs
-    and PowerShell modules are looked up reset to trusted values."""
-    env = dict(os.environ)
+    """Environment for child processes, built from an allowlist: an elevated process inherits the user's own
+    variables (HKCU\Environment, which the user can write), so nothing that decides which code is loaded is passed
+    on (COR_*/DOTNET_* profilers, PSModulePath, PATH, PATHEXT, ComSpec, __PSLockdownPolicy, ...). Paths come from
+    Windows' known folders; PowerShell's module path is pinned to the system modules (Program Files is added by
+    PowerShell itself), so modules in the user's Documents are never loaded."""
+    env = {k: os.environ[k] for k in _KEEP if k in os.environ}
     sysdir = system32()
     win = os.path.dirname(sysdir)
     env["SystemRoot"] = env["windir"] = win
     env["ComSpec"] = os.path.join(sysdir, "cmd.exe")
     env["ProgramFiles"] = program_files()
     env["ProgramFiles(x86)"] = program_files_x86()
-    env["PATH"] = os.pathsep.join([sysdir, win, os.path.join(sysdir, "WindowsPowerShell", "v1.0")])
-    env.pop("PSModulePath", None)   # PowerShell then rebuilds its default module path
+    env["PATH"] = os.pathsep.join([sysdir, win, os.path.join(sysdir, "Wbem"),
+                                   os.path.join(sysdir, "WindowsPowerShell", "v1.0")])
+    env["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+    env["PSModulePath"] = os.path.join(sysdir, "WindowsPowerShell", "v1.0", "Modules")
+    env["TEMP"] = env["TMP"] = os.path.join(win, "Temp") if _is_admin() else os.environ.get("TEMP", os.path.join(win, "Temp"))
     return env
+
+
+def _is_admin() -> bool:
+    """True in an elevated process (then the child's TEMP is the Windows temp folder, not the user's)."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:   # not Windows, or no shell32
+        return False

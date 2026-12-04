@@ -846,3 +846,22 @@ class Round9(ServerCase):
         self.assertEqual(self.call("GET", "/api/status", signed=False, headers=h)[0], 401)
         self.write_cfg(path, SECRET, 1_000_000)
         self.assertEqual(self.call("GET", "/api/status", signed=False, headers=h)[0], 401)
+
+
+class Round13(unittest.TestCase):
+    def test_child_environment_is_an_allowlist(self):
+        from unittest import mock
+        from vobank_wake import winpaths as W
+        planted = {"COR_ENABLE_PROFILING": "1", "COR_PROFILER_PATH": r"C:\evil.dll", "DOTNET_STARTUP_HOOKS": "x",
+                   "PSModulePath": r"C:\Users\u\Documents\WindowsPowerShell\Modules", "PATH": r"C:\Users\u\bin",
+                   "USERNAME": "u"}
+        with mock.patch.dict(os.environ, planted, clear=False), \
+                mock.patch.object(W, "system32", return_value=r"C:\Windows\System32"), \
+                mock.patch.object(W, "program_files", return_value=r"C:\Program Files"), \
+                mock.patch.object(W, "program_files_x86", return_value=r"C:\Program Files (x86)"):
+            env = W.clean_env()
+        for k in ("COR_ENABLE_PROFILING", "COR_PROFILER_PATH", "DOTNET_STARTUP_HOOKS"):
+            self.assertNotIn(k, env)
+        self.assertEqual(env["PSModulePath"], os.path.join(r"C:\Windows\System32", "WindowsPowerShell", "v1.0", "Modules"))
+        self.assertNotIn(r"C:\Users\u\bin", env["PATH"])
+        self.assertEqual(env["USERNAME"], "u")

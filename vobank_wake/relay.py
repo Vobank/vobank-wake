@@ -290,6 +290,7 @@ class Relay:
             for k in [k for k, seen in self.nonces.items() if now - seen > NONCE_KEEP]:
                 del self.nonces[k]
             if nonce in self.nonces:
+                self.replayed = nonce   # correctly signed, already used: a retry, not a pairing problem
                 return False
             self.nonces[nonce] = now
             while len(self.nonces) > 50_000:
@@ -398,9 +399,11 @@ def make_handler(relay: Relay):
                 return self._json(HTTPStatus.SERVICE_UNAVAILABLE,
                                   {"error": "the relay has just started; try again in a few seconds",
                                    "code": "just_started"}, {"Retry-After": str(FUTURE_SKEW + 1)}) or False
-            reply: Dict[str, Any] = {"error": "not signed with this relay's secret: pair the app again",
-                                     "code": "unauthorized"}
             nonce = self.headers.get("X-AR-Nonce", "") or ""
+            if nonce and getattr(relay, "replayed", None) == nonce:
+                reply: Dict[str, Any] = {"error": "this request was already sent once; send it again", "code": "replay"}
+            else:
+                reply = {"error": "not signed with this relay's secret: pair the app again", "code": "unauthorized"}
             secret = relay.secret
             if secret and re.fullmatch(r"[0-9a-f]{32}", nonce):   # signed clock, so a phone with a wrong clock can correct itself
                 reply["now"] = int(now)
