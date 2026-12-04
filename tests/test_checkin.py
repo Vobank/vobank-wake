@@ -809,6 +809,20 @@ class DoctorTests(Base):
                                              r"</Exec></Actions><Settings>")
         self.assertNotIn("checkin_paths", self.run_with(task_xml=xml))
 
+    def test_damaged_config_recovers_with_rotate(self):
+        os.makedirs(os.path.dirname(C.config_path()), exist_ok=True)
+        with open(C.config_path(), "w", encoding="utf-8") as f:
+            f.write("{broken")
+        by = self.run_with()
+        fix = by["checkin_config"]["fix"]
+        self.assertIn("checkin enable --rotate", fix)            # the flag sits inside the command, not after it
+        rc, out, err = self.cli("enable")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--rotate", err + out)
+        rc, out, err = self.cli("enable", "--rotate")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNotNone(C.load_config())
+
     def test_absent_without_config_and_not_forced(self):
         self.assertEqual(C.doctor_checks(lambda a: self.fail("must not run")), [])
 

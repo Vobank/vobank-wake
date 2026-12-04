@@ -346,7 +346,8 @@ def load_config() -> Optional[Dict[str, Any]]:
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
-        raise CheckinError("cannot read %s: %s" % (config_path(), e))
+        raise CheckinError("cannot read %s: %s; start over with `checkin enable --rotate` (a new phone button)"
+                           % (config_path(), e))
     return validate_config(cfg)
 
 
@@ -490,12 +491,13 @@ def task_paths(run=None) -> Tuple[Optional[str], Optional[str]]:
     return (None if bad(c) else c), (None if bad(w) else w)
 
 
-def enable_hint() -> str:
+def enable_hint(extra: str = "") -> str:
     """How to (re)create the task: the plugin's launcher by absolute path (the plain name is not on PATH)."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     launcher = os.path.join(root, "launcher", "vobank-wake.cmd" if os.name == "nt" else "vobank-wake")
-    return ('/wake:setup in Claude Code, or in PowerShell: & "%s" checkin enable (in cmd without the "& ")' % launcher
-            if os.name == "nt" else '/wake:setup in Claude Code, or "%s" checkin enable' % launcher)
+    tail = "checkin enable" + (" " + extra if extra else "")
+    return ('/wake:setup in Claude Code, or in PowerShell: & "%s" %s (in cmd without the "& ")' % (launcher, tail)
+            if os.name == "nt" else '/wake:setup in Claude Code, or "%s" %s' % (launcher, tail))
 
 
 # --------------------------------------------------------------------------- mailbox
@@ -807,7 +809,7 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
     try:
         cfg = load_config()
     except CheckinError as e:
-        return [_chk("checkin_config", "FAIL", str(e), "run: " + enable_hint() + " --rotate")]
+        return [_chk("checkin_config", "FAIL", str(e), "run: " + enable_hint("--rotate") + " (a new topic and word: save the new phone button)")]
     if cfg is None and not force:
         return []
     out: List[Dict[str, Any]] = []
@@ -943,7 +945,12 @@ def cmd_enable(argv: List[str]) -> int:
     ap.add_argument("--rotate", action="store_true", help="new topic and wake word (the old phone button stops working)")
     a = ap.parse_args(argv)
     try:
-        cfg = load_config()
+        try:
+            cfg = load_config()
+        except CheckinError:
+            if not a.rotate:
+                raise   # the message says to use --rotate
+            cfg = None  # a damaged file (power cut): --rotate starts over with a new topic and word
         if cfg is None or a.rotate:
             cfg = {"topic": new_topic(), "word": new_word(), "server": DEFAULT_SERVER}
         if a.server:
