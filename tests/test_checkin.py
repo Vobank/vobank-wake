@@ -529,9 +529,10 @@ class HoldTests(Base):
         self.alive = False
         self.assertIsNone(C.hold_info())
         self.assertFalse(C.request_release())
-        self.assertIn("last holder ended", self.cli("release")[1])
         self.cfg()
-        self.assertIn("none (the last holder ended)", self.cli("status")[1])
+        self.assertIn("none (the last holder ended)", self.cli("status")[1])   # shown once ...
+        self.assertFalse(os.path.exists(C.hold_path()))                         # ... and the record is removed
+        self.assertNotIn("last holder ended", self.cli("release")[1])
 
     def test_release_stops_holder_via_stop_file(self):
         seen = {}

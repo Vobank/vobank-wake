@@ -589,9 +589,12 @@ def hold_info() -> Optional[Dict[str, Any]]:
 
 
 def hold_ended() -> bool:
-    """True when a hold record is still current but its holder process is gone."""
+    """True when a hold record is left but its holder process is gone (the record is then removed)."""
     h = _hold_record()
-    return h is not None and not _holder_alive(h)
+    if h is not None and not _holder_alive(h):
+        _rm(hold_path())   # a crash, kill or power loss left it: shown once, then gone
+        return True
+    return False
 
 
 def _hold_record() -> Optional[Dict[str, Any]]:
@@ -1052,6 +1055,12 @@ def cmd_test(argv: List[str]) -> int:
     if res == "woke":
         print("OK: the loop works (publish -> mailbox -> check). The real task does the same every %s min." % cfg["every"])
         return 0
+    # the test's own wake word may still be in the mailbox: move the floor past it, so the next scheduled check does
+    # not hold the PC awake for a press nobody made
+    fresh = load_config()
+    if fresh is not None:
+        fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
+        save_config(fresh)
     print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
           file=sys.stderr)
     return 1

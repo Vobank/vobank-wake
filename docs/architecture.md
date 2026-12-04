@@ -132,7 +132,7 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   task run may hold several times this way; the task limit is a fixed 24 h and the holds of one run share 22 h. Check-in targets S3 sleep: with Modern Standby (S0ix) the unbiased clock may keep
   counting, so the hold may miss a sleep (doctor warns; use `checkin release` first). `hold_info` also checks the
   holder pid is alive (`_pid_alive`) and has the recorded creation time (`ctime`, `_proc_start`; pid reuse); a dead one shows
-  "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end. The poll reads the answer
+  "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end/ctime (a dead holder's record is removed when noticed). The poll reads the answer
   line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
   `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
 - `doctor` adds `checkin_*` checks (task + WakeToRun, Sleep-after `STANDBYIDLE` AC != 0, `UNATTENDSLEEP` if readable,
