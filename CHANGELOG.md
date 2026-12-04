@@ -10,6 +10,9 @@ First version.
   the wake word; on a match the PC holds itself awake (`checkin enable|run|status|release|disable|test`). A hold ends on
   time, on `checkin release`/`disable`, or when the user puts the PC to sleep (then it checks again at once); presses
   made while the PC was already awake never wake it later; ages use ntfy's clock.
+- Hardened by 41 strict review rounds: no path from user-writable data to an elevated action; checks never undo
+  rotate/disable; disk, network and clock failures are logged and never replay a press; `checkin test` tolerates a
+  batching ntfy server.
 - Firewall: our rule allows TCP 3389 only from 100.64.0.0/10 and only on the `Tailscale` network adapter. Setup refuses
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
   cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not

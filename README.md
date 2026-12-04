@@ -37,7 +37,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   check) is dropped, with its age taken from the ntfy server's clock (HTTP `Date`), so a wrong PC clock does not matter: if the PC was signed out or restarting, press again. Presses made while the PC is
   already awake are ignored after the hold ends, so putting it to sleep is not undone at the next check.
 - Other commands: `checkin status` (topic masked, task, last check, last wake), `checkin test` (publishes the wake word
-  and checks once), `checkin release` (ends a hold), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
+  and checks the mailbox, re-reading twice if the server is slow to show it), `checkin release` (ends a hold), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
 - After updating the plugin or Python, run `checkin enable` again: the task stores the program's path, and `doctor`
   reports a task that points to a removed version.
 - Privacy and security: **the topic is the secret.** Whoever has it can only wake the PC: signing in still needs

@@ -1203,7 +1203,10 @@ def cmd_test(argv: List[str]) -> int:
         if res != "nothing":
             break
         _sleep(1.5)
-        cfg = load_config() or cfg
+        try:
+            cfg = load_config() or cfg
+        except CheckinError:
+            pass   # keep the copy we have; the next read reports the damage
         res = run_check(cfg, stay=0)
     if res == "woke":
         print("OK: the loop works (publish -> mailbox -> check). The real task does the same every %s min." % cfg["every"])
