@@ -882,8 +882,9 @@ class Round9(ServerCase):
                 with self.assertRaises(SystemExit) as cm:
                     self._run(cmd, "--config", str(path))
                 self.assertIn("port", str(cm.exception))
-            rc, _ = self._run("init", "--config", str(path))
-            self.assertEqual(rc, 2)
+            rc, _ = self._run("init", "--config", str(path))   # round 16: init repairs it (default port), exit 0
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(path.read_text())["port"], relay.DEFAULT_PORT)
 
     def test_status_prints_no_bind_field(self):
         path = Path(self.tmp.name) / "b.json"

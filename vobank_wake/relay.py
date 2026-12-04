@@ -152,8 +152,8 @@ def write_private(path: Path, text: str) -> None:
 
 def _port_ok(v: Any) -> bool:
     """A port number (int or digit string) from 1 to 65535."""
-    return not isinstance(v, bool) and isinstance(v, (int, str)) and str(v).strip().isdigit() \
-        and 1 <= int(v) <= 65535
+    return not isinstance(v, bool) and isinstance(v, (int, str)) \
+        and re.fullmatch(r"\d{1,5}", str(v).strip(), re.ASCII) is not None and 1 <= int(v) <= 65535
 
 
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -759,17 +759,22 @@ def _cmd_init(args: argparse.Namespace) -> int:
         old_port = cfg_port(old)
     except ValueError as e:
         if not args.port:
-            print(f"error: the existing config {path}: {e}; pass --port", file=sys.stderr)
-            return 2
+            print(f"note: the existing config's port is unusable ({e}); using {DEFAULT_PORT} (or pass --port)",
+                  file=sys.stderr)
         old_port = DEFAULT_PORT
     keep = _good_secret(old) and not args.force
     secret = old["secret"] if keep else secrets.token_urlsafe(32)
-    host = args.host or old.get("public_host") or tailscale_ipv4()
+    host = args.host or (old.get("public_host") if isinstance(old.get("public_host"), str) else None) or tailscale_ipv4()
     cfg = dict(old)   # every field not given on the command line stays (rdp_port, bind, ...)
-    if cfg.get("rdp_port") is not None and not _port_ok(cfg["rdp_port"]):   # init always leaves a usable file
+    # init always leaves a usable file: an unusable optional field kept from the old file is dropped (its default
+    # applies) unless the command line gives it
+    if cfg.get("rdp_port") is not None and not _port_ok(cfg["rdp_port"]):
         print(f"note: dropped the unusable field rdp_port={cfg.pop('rdp_port')!r} (default {RDP_PORT})", file=sys.stderr)
-    cfg.update({"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
-                "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
+    for k in ("pc_host", "broadcast", "public_host"):
+        if cfg.get(k) is not None and not isinstance(cfg[k], str):
+            print(f"note: dropped the unusable field {k}={cfg.pop(k)!r}", file=sys.stderr)
+    cfg.update({"mac": mac, "secret": secret, "pc_host": args.pc_host or cfg.get("pc_host") or "",
+                "broadcast": args.broadcast or cfg.get("broadcast") or magic.DEFAULT_BROADCAST,
                 "port": args.port or old_port, "public_host": host or ""})
     write_private(path, json.dumps(cfg, indent=2) + "\n")
     print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if keep else ""))
