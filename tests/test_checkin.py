@@ -500,7 +500,7 @@ class HoldTests(Base):
         self.get_error = None
         self.now += 600
         c = C.load_config()
-        body = C._Body(msg("t", c["word"], int(t_pub) + 40).encode())   # the test's own word, published late in the retry
+        body = C._Body(msg("t", c["word"], int(t_pub)).encode())   # the test's own word (published before its poll)
         body.date = float(self.now)
         self.body = body
         self.assertEqual(C.run_check(c), "nothing")
