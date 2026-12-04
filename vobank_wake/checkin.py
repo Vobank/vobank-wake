@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import email.utils
+import html
 import json
 import os
 import re
@@ -474,6 +475,24 @@ def task_info(run=None) -> Tuple[bool, Optional[bool], Optional[int]]:
     return True, (wake.group(1).lower() == "true") if wake else False, minutes
 
 
+def task_paths(run=None) -> Tuple[Optional[str], Optional[str]]:
+    """(Command, WorkingDirectory) of the task, from its XML; (None, None) when absent or unreadable."""
+    rc, out, _ = (run or _run)(schtasks_query_argv())
+    if rc != 0 or "<Task" not in out:
+        return None, None
+    cmd = re.search(r"<Command>\s*(.*?)\s*</Command>", out, re.S)
+    wd = re.search(r"<WorkingDirectory>\s*(.*?)\s*</WorkingDirectory>", out, re.S)
+    unq = lambda m: html.unescape(m.group(1)).strip().strip('"') if m else None   # noqa: E731
+    return unq(cmd), unq(wd)
+
+
+def enable_hint() -> str:
+    """How to (re)create the task: the plugin's launcher by absolute path (the plain name is not on PATH)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    launcher = os.path.join(root, "launcher", "vobank-wake.cmd" if os.name == "nt" else "vobank-wake")
+    return '/wake:setup in Claude Code, or "%s" checkin enable' % launcher
+
+
 # --------------------------------------------------------------------------- mailbox
 
 def poll_url(cfg: Dict[str, Any]) -> str:
@@ -788,12 +807,21 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
         return []
     out: List[Dict[str, Any]] = []
     present, wake, minutes = task_info(run)
+    if present:
+        cmd, wd = task_paths(run)
+        missing = [x for x in (cmd, wd) if x and not os.path.exists(x)]
+        if wd and os.path.isdir(wd) and not os.path.isdir(os.path.join(wd, "vobank_wake")):
+            missing.append(os.path.join(wd, "vobank_wake"))
+        if missing:
+            out.append(_chk("checkin_paths", "FAIL", "the check-in task points to %s, which no longer exists (the "
+                            "plugin or Python was updated or moved): every check fails silently" % ", ".join(missing),
+                            "run: " + enable_hint() + " (recreates the task for this version)"))
     if not present:
         out.append(_chk("checkin_task", "FAIL" if cfg else "warn", "the check-in task is not present",
-                        "run: vobank-wake checkin enable"))
+                        "run: " + enable_hint()))
     elif not wake:
         out.append(_chk("checkin_task", "FAIL", "the check-in task does not have 'Wake the computer to run this task'",
-                        "run: vobank-wake checkin enable (recreates it)"))
+                        "run: " + enable_hint() + " (recreates it)"))
     else:
         out.append(_chk("checkin_task", "ok", "check-in task present, wakes the PC every %s min" % (minutes or "?")))
     pc = winpaths.system_exe("powercfg.exe")

@@ -793,6 +793,16 @@ class DoctorTests(Base):
         by = self.run_with()
         self.assertEqual([c["status"] for c in by.values()], ["ok"] * 6)
 
+    def test_task_pointing_to_a_removed_plugin_version_fails(self):
+        gone = os.path.join(self.tmp.name if hasattr(self, "tmp") else os.getcwd(), "old-version-gone")
+        xml = StatusDisableTests.XML.replace("<Settings>", "<Actions><Exec><Command>%s</Command><WorkingDirectory>%s"
+                                             "</WorkingDirectory></Exec></Actions><Settings>"
+                                             % (os.path.join(gone, "pythonw.exe"), gone))
+        by = self.run_with(task_xml=xml)
+        self.assertEqual(by["checkin_paths"]["status"], "FAIL")
+        self.assertIn("checkin enable", by["checkin_paths"]["fix"])
+        self.assertNotIn("run: vobank-wake checkin", by["checkin_paths"]["fix"])   # the launcher by its full path
+
     def test_absent_without_config_and_not_forced(self):
         self.assertEqual(C.doctor_checks(lambda a: self.fail("must not run")), [])
 

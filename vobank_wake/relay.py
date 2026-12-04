@@ -824,7 +824,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             return 2
         print(f"error: cannot listen on {bind}:{port}: {e}", file=sys.stderr)
         return 2
-    print(f"vobank-wake relay listening on http://{bind}:{port}/ (every API request must be signed). Ctrl+C stops.")
+    print(f"vobank-wake relay listening on http://{bind}:{port}/ (every API request must be signed). Ctrl+C stops.", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
