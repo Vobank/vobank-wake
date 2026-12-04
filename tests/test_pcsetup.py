@@ -1098,3 +1098,22 @@ class Round4(Base):
             with open(os.path.join(root, name), encoding="utf-8") as f:
                 text = f.read()
             self.assertLess(text.index("VOBANK_WAKE_USER"), text.index(cd), name)
+
+
+class RealAdminFirewall(unittest.TestCase):
+    """tests/fixtures/firewall_real_admin.json: the read-only dump of a real Windows 11 PC taken from an elevated prompt
+    with tools/dump-firewall.ps1 (user names, SIDs and addresses replaced). Every rule has its port filter, so this
+    checks that stock Windows rules are never judged able to reach Remote Desktop, while an open rule still is."""
+
+    def test_stock_rules_do_not_reach_rdp(self):
+        rules = json.loads(fixture("firewall_real_admin.json"))
+        self.assertGreater(len(rules), 100)
+        self.assertTrue(all(r["HasPort"] for r in rules))
+        flagged = [r["Display"] for r in rules if P.reach(r) != "no"]
+        self.assertEqual(flagged, [])
+
+    def test_an_open_rule_added_to_them_is_found(self):
+        rules = json.loads(fixture("firewall_real_admin.json"))
+        bad = dict(rules[0], Name="x", Display="Allow RDP", Protocol="TCP", LocalPort="3389", Program="Any", Service="Any",
+                   Remote="Any", LocalAddress="Any", Owner="", Package="", Interface="Any", Profile="Any")
+        self.assertEqual(P.reach(bad), "yes")
