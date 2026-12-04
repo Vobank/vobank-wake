@@ -4,7 +4,7 @@
 
 First version.
 
-- `doctor`, `setup`, `undo` for the Windows PC; `wake`, `relay init|serve|status` for the always-on device.
+- `doctor`, `setup`, `undo` for the Windows PC; `wake`, `relay init|rotate|serve|status` for the always-on device.
 - Firewall: our rule allows TCP 3389 only from 100.64.0.0/10 and only on the `Tailscale` network adapter. Setup refuses
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
   cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not
@@ -51,6 +51,8 @@ First version.
   `--for-user` (added to the elevated command that setup and doctor print, captured before elevation); the launchers
   no longer export it; both undo records keep the Run value they wrote and undo leaves an entry that no longer
   equals it, with a warning; `setup --project P --logon-only` / `undo --logon-only` need no
-  administrator and keep a separate minimal record (only the old Run value) in HKCU `logon-undo`; setup re-reads
+  administrator and keep a separate minimal record (the old Run value and the value setup wrote, `wrote`) in HKCU `logon-undo`; setup re-reads
   the firewall before turning RDP on and refuses while a rule can still let 3389 in from outside Tailscale.
+- `relay rotate` replaces only the secret (atomic write, everything else kept) for a lost phone; `init --force` keeps
+  every field not given and needs `--mac` only without a config; a reload clears nonces only when the secret changes.
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

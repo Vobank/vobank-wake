@@ -265,6 +265,19 @@ class SetupTests(Base):
         self.assertEqual(self.reg.writes, [])
         self.assertFalse(self.undo_exists())
 
+    def test_dry_run_with_unreadable_firewall_does_not_claim_rdp_on(self):
+        self.admin = False
+
+        def failing(argv):
+            if "Get-NetFirewallPortFilter" in argv[-1]:
+                return 1, "", "Access is denied."
+            return self.sys(argv)
+        with mock.patch.object(P, "_run", failing):
+            rc, out = self.call("setup", "--dry-run", "--project", self.proj)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("turn Remote Desktop on", out)
+        self.assertIn("Remote Desktop: decided after the firewall check (needs an administrator prompt)", out)
+
     def test_non_admin_refused(self):
         self.admin = False
         rc, out = self.call("setup", "--yes")

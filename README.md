@@ -98,7 +98,7 @@ then `systemctl --user daemon-reload && systemctl --user enable --now vobank-wak
 `sudo loginctl enable-linger $USER`. Logs: `journalctl --user -u vobank-wake`. If Tailscale comes up after the relay
 (the relay waits up to 120 s for it, then exits), `Restart=on-failure` starts it again.
 
-**Lost the phone?** Run `relay init --force` on the relay device: the old pairing stops working at once (the running relay re-reads its config on the next request, no restart); pair the new phone with the new QR.
+**Lost the phone?** Run `python -m vobank_wake relay rotate` on the relay device (it replaces only the secret and keeps port, PC and the rest): the old pairing stops working at once (the running relay re-reads its config on the next request, no restart); pair the new phone with the new QR.
 
 If a request fails with *the relay has just started*, the page waits a few seconds and tries again by itself.
 

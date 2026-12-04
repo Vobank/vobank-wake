@@ -661,12 +661,16 @@ class Round8(ServerCase):
         new = "n3w-" + "z" * 40
         self.write_cfg(path, new, 1_000_000)
         self.assertEqual(self.call("GET", "/api/status")[0], 401)                  # old signature
+        self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 503)     # just started with the new secret
+        self.now += 20
         self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)      # new signature
         path.write_text("{ not json", encoding="utf-8")
         os.utime(str(path), ns=(0, 5_000_000_000))
         self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 401)      # fail closed, not the old secret
         self.assertEqual(self.call("GET", "/api/status")[0], 401)
         self.write_cfg(path, new, 9_000_000_000)
+        self.call("GET", "/api/status", secret=new)   # reload
+        self.now += 20
         self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)
 
     def test_wait_for_tailscale_retries_then_gives_up(self):
@@ -701,3 +705,70 @@ class Round8(ServerCase):
             path.unlink()
             relay.main(base)
         self.assertEqual(json.loads(path.read_text())["port"], relay.DEFAULT_PORT)
+
+
+class Round9(ServerCase):
+    """Review round 9: relay rotate, init --force keeps fields, reload keeps nonces for the same secret."""
+
+    write_cfg = Round8.write_cfg
+
+    def _run(self, *argv):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = relay.main(list(argv))
+        return rc, buf.getvalue()
+
+    def _full(self, path):
+        path.write_text(json.dumps({"secret": SECRET, "mac": MAC, "port": 9123, "pc_host": "pc1", "broadcast": "10.0.0.255",
+                                    "public_host": "100.64.0.9", "rdp_port": 3390}), encoding="utf-8")
+
+    def test_rotate_keeps_fields_and_running_relay_switches(self):
+        path = Path(self.tmp.name) / "r.json"
+        self._full(path)
+        before = json.loads(path.read_text())
+        self.relay.config_file = path
+        self.relay._cfg_stat = self.relay._stat_key()
+        self.assertEqual(self.call("GET", "/api/status")[0], 200)
+        rc, out = self._run("rotate", "--config", str(path))
+        self.assertEqual(rc, 0)
+        after = json.loads(path.read_text())
+        self.assertNotEqual(after["secret"], SECRET)
+        self.assertEqual({k: v for k, v in after.items() if k != "secret"},
+                         {k: v for k, v in before.items() if k != "secret"})
+        self.assertIn(after["secret"], out)
+        self.assertEqual([p for p in os.listdir(self.tmp.name) if p.endswith(".tmp")], [])
+        self.assertEqual(self.call("GET", "/api/status")[0], 401)
+        self.now += 20   # the just-started window after the secret changed
+        self.assertEqual(self.call("GET", "/api/status", secret=after["secret"])[0], 200)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_rotate_without_config_fails(self):
+        with self.assertRaises(SystemExit):
+            self._run("rotate", "--config", str(Path(self.tmp.name) / "none.json"))
+
+    def test_init_force_without_mac_keeps_fields(self):
+        path = Path(self.tmp.name) / "f.json"
+        self._full(path)
+        before = json.loads(path.read_text())
+        rc, _ = self._run("init", "--force", "--config", str(path))
+        self.assertEqual(rc, 0)
+        after = json.loads(path.read_text())
+        self.assertNotEqual(after["secret"], SECRET)
+        self.assertEqual({k: v for k, v in after.items() if k != "secret"},
+                         {k: v for k, v in before.items() if k != "secret"})
+        rc, _ = self._run("init", "--config", str(Path(self.tmp.name) / "new.json"))
+        self.assertEqual(rc, 2)   # no config yet: --mac required
+
+    def test_reload_with_same_secret_keeps_nonces(self):
+        path = Path(self.tmp.name) / "s.json"
+        self.write_cfg(path, SECRET, 0)
+        self.relay.config_file = path
+        self.relay._cfg_stat = self.relay._stat_key()
+        st, _, _, h = self.call("GET", "/api/status")
+        self.assertEqual(st, 200)
+        self.assertEqual(self.call("GET", "/api/status", signed=False, headers=h)[0], 401)
+        self.write_cfg(path, SECRET, 1_000_000)
+        self.assertEqual(self.call("GET", "/api/status", signed=False, headers=h)[0], 401)

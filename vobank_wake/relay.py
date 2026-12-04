@@ -115,11 +115,20 @@ def log_path() -> Path:
 def write_private(path: Path, text: str) -> None:
     """Write `text` to `path`, creating it with mode 0600 on POSIX (Windows ACLs already default to the user)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    if os.name == "posix":
-        os.chmod(str(path), 0o600)   # also tightens a file that already existed with looser rights
+    tmp = path.with_name(path.name + ".%d.tmp" % os.getpid())   # atomic: a reader never sees a half-written file
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if os.name == "posix":
+            os.chmod(str(tmp), 0o600)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
 
 
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
@@ -211,11 +220,14 @@ class Relay:
                 if key is None:
                     raise ValueError("config file missing")
                 cfg = load_config(self.config_file)
+                changed = cfg["secret"] != self.secret
                 self._apply(cfg)
             except (SystemExit, ValueError, KeyError, TypeError):
                 self.secret = None
                 return
-            self.nonces.clear()   # a new secret starts with a clean replay memory
+            if changed:   # a new secret starts with a clean replay memory and the just-started window
+                self.nonces.clear()
+                self.started = self.clock()
 
     def _default_wake(self, mac: bytes, broadcast: str) -> None:
         """First packet now (an OSError reaches the caller, who answers 502); the other two, 1 s apart, in a thread
@@ -658,27 +670,48 @@ def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) ->
 
 
 # ------------------------------------------------------------------------------------------- CLI
+def _read_old(path: Path) -> Dict[str, Any]:
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return old if isinstance(old, dict) else {}
+
+
+def _good_secret(old: Dict[str, Any]) -> bool:
+    return isinstance(old.get("secret"), str) and len(old["secret"]) >= 32
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     path = Path(args.config) if args.config else config_path()
+    old = _read_old(path) if path.exists() else {}
     try:
-        mac = magic.format_mac(magic.parse_mac(args.mac))
-    except ValueError as e:
+        if not (args.mac or old.get("mac")):
+            raise ValueError("--mac is required when there is no config yet")
+        mac = magic.format_mac(magic.parse_mac(args.mac or old["mac"]))
+    except (ValueError, TypeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    old: Dict[str, Any] = {}
-    if path.exists() and not args.force:
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}
-    secret = old.get("secret") if isinstance(old.get("secret"), str) and len(old.get("secret", "")) >= 32 \
-        else secrets.token_urlsafe(32)
+    keep = _good_secret(old) and not args.force
+    secret = old["secret"] if keep else secrets.token_urlsafe(32)
     host = args.host or old.get("public_host") or tailscale_ipv4()
-    cfg = {"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
-           "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
-           "port": args.port or int(old.get("port") or DEFAULT_PORT), "public_host": host or ""}
+    cfg = dict(old)   # every field not given on the command line stays (rdp_port, bind, ...)
+    cfg.update({"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
+                "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
+                "port": args.port or int(old.get("port") or DEFAULT_PORT), "public_host": host or ""})
     write_private(path, json.dumps(cfg, indent=2) + "\n")
-    print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if old.get("secret") == secret else ""))
+    print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if keep else ""))
+    print_pairing(cfg, path=path)
+    return 0
+
+
+def _cmd_rotate(args: argparse.Namespace) -> int:
+    """Lost phone: replace ONLY the secret; the running relay picks it up on the next request."""
+    path = Path(args.config) if args.config else config_path()
+    cfg = load_config(path)
+    cfg = dict(_read_old(path), secret=secrets.token_urlsafe(32))
+    write_private(path, json.dumps(cfg, indent=2) + "\n")
+    print(f"Rotated the secret in {path}; the old pairing no longer works.")
     print_pairing(cfg, path=path)
     return 0
 
@@ -720,12 +753,14 @@ def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(prog="vobank_wake relay", description="Wake-on-LAN relay for always-on devices.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init", help="write the config with a fresh secret and print the pairing link + QR")
-    p.add_argument("--mac", required=True, help="MAC address of the PC's wired network card")
+    p.add_argument("--mac", help="MAC address of the PC's wired network card (required when there is no config yet)")
     p.add_argument("--pc-host", help="PC's Tailscale name or IP (for the status check and the Connect button)")
     p.add_argument("--broadcast", help="broadcast address (default 255.255.255.255)")
     p.add_argument("--host", help="address the phone uses to reach this relay (default: this Tailscale IP)")
     p.add_argument("--port", type=_port, help=f"port (default: the existing config's, else {DEFAULT_PORT})")
     p.add_argument("--force", action="store_true", help="create a new secret even if a config exists")
+    p.add_argument("--config", help=argparse.SUPPRESS)
+    p = sub.add_parser("rotate", help="lost phone: new secret only (everything else kept), print the new pairing link + QR")
     p.add_argument("--config", help=argparse.SUPPRESS)
     p = sub.add_parser("serve", help="run the relay")
     p.add_argument("--bind", help="address to listen on (default: the Tailscale IPv4)")
@@ -737,4 +772,4 @@ def main(argv: Optional[list] = None) -> int:
     p = sub.add_parser("status", help="show the config path, PC, bind and the pairing link again")
     p.add_argument("--config", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
-    return {"init": _cmd_init, "serve": _cmd_serve, "status": _cmd_status}[args.cmd](args)
+    return {"init": _cmd_init, "rotate": _cmd_rotate, "serve": _cmd_serve, "status": _cmd_status}[args.cmd](args)

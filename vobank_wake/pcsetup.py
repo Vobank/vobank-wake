@@ -883,7 +883,9 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
             ops.append(_reg_op("HKLM", TS_KEY, "fDenyTSConnections", 0))
         if nla != UNKNOWN and nla != 1:
             ops.append(_reg_op("HKLM", RDP_TCP_KEY, "UserAuthentication", 1))
-        if profile_refused:
+        if blockers is None:
+            warns.append("Remote Desktop: decided after the firewall check (needs an administrator prompt)")
+        elif profile_refused:
             pass   # the refusal naming the firewall profile has been added by _plan_firewall
         elif blockers:
             lines = ["  %s\n    disable: Disable-NetFirewallRule -Name %s\n    or limit: Set-NetFirewallRule -Name %s "
@@ -912,7 +914,7 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
     return steps, warns
 
 
-def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) -> List[Dict[str, Any]]:
+def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) -> Optional[List[Dict[str, Any]]]:
     """Firewall steps: our Tailscale-only rule (bound to the Tailscale adapter) and the enabled stock RDP
     rules turned off. Fails closed: an unreadable firewall stops setup (strict) instead of being treated as empty."""
     rules, profiles, fwhy = read_firewall_full()
@@ -921,7 +923,7 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
         if strict:
             raise SetupError(msg + "; setup stops without changing anything. Run it from an elevated prompt")
         warns.append(msg + "; the firewall steps are not shown in this dry run")
-        return []
+        return None   # unknown: the caller must not plan Remote Desktop
     pprob = profile_problems(profiles or [])
     if pprob:
         warns.append(REFUSED + "Remote Desktop is not turned on: " + "; ".join(pprob)
