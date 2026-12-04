@@ -8,12 +8,14 @@ First version.
 - Firewall: our rule allows TCP 3389 only from 100.64.0.0/10 and only on the `Tailscale` network adapter. Setup refuses
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
   cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not
-  owner-scoped or package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 as a port,
+  owner-scoped or package rules, Program Any/svchost (not System), Service Any/TermService, LocalPort naming 3389 as a port,
   range or list, or Any; read from the ActiveStore so GPO/MDM rules count; it flags rules that can let Remote Desktop
   in, not every open port), so stock Windows 11 rules (Store, Windows Security,
   Start ...) no longer fail it; a rule bound to the Tailscale adapter is fine and a rule with missing filters is only
-  a warning. Setup closes the Public profile of the stock rules; doctor reports any other rule that certainly lets
-  3389 in from outside Tailscale. Doctor says the firewall needs an administrator prompt only when reading it was
+  a warning. Stock and other rules are judged the same way: setup turns the stock Remote Desktop rules off (the Tailscale-only rule replaces them),
+  and any rule that still certainly lets 3389 in from outside Tailscale (any profile) is a doctor FAIL and blocks the
+  Remote Desktop step. The same read checks the firewall profiles: one that is off or allows inbound by default
+  fails doctor and blocks that step (`NotConfigured` is fine). Doctor says the firewall needs an administrator prompt only when reading it was
   denied.
 - PowerShell values are quoted with every single-quote character (U+0027, U+2018, U+2019, U+201A, U+201B) doubled.
 - The undo record is one REG_SZ JSON value, `HKLM\SOFTWARE\Vobank\vobank-wake` `undo` (only administrators can
@@ -46,7 +48,9 @@ First version.
   `code.cmd`); a value equal to ours is treated as ours (undo deletes it), any other value that cannot be restored is
   recorded as unknown and left alone instead of making setup refuse.
 - Setup prints which account gets the sign-in entry and skips it when the elevated account differs from the one in
-  `VOBANK_WAKE_USER` (set by the launchers); `setup --project P --logon-only` / `undo --logon-only` need no
+  `--for-user` (added to the elevated command that setup and doctor print, captured before elevation); the launchers
+  no longer export it; both undo records keep the Run value they wrote and undo leaves an entry that no longer
+  equals it, with a warning; `setup --project P --logon-only` / `undo --logon-only` need no
   administrator and keep a separate minimal record (only the old Run value) in HKCU `logon-undo`; setup re-reads
   the firewall before turning RDP on and refuses while a rule can still let 3389 in from outside Tailscale.
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

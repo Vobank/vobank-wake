@@ -9,8 +9,6 @@
 # plugin folder, which "-m" puts first on sys.path.
 # The caller's folder is passed on as VOBANK_WAKE_CWD, so a relative --project is resolved against it
 # (and not against the plugin folder the launcher changes into).
-VOBANK_WAKE_USER="${USER:-$(id -un)}"
-export VOBANK_WAKE_USER
 VOBANK_WAKE_CWD="$(pwd)"
 export VOBANK_WAKE_CWD
 here="$(cd "$(dirname "$0")/.." && pwd)" || exit 1

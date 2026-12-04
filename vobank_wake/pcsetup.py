@@ -42,7 +42,6 @@ UNKNOWN = "unknown"          # recorded in the undo record when a value could no
 REFUSED = "refused: "        # prefix of a plan warning that makes setup exit 1
 RUN_VALUE = "vobank-wake-open"
 TAILSCALE_V6 = "fd7a:115c:a1e0::/48"
-USER_ENV = "VOBANK_WAKE_USER"   # set by the launchers: the account that started the command
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 POWER_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
 TS_KEY = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
@@ -272,14 +271,16 @@ FIREWALL_PS = (
     "$app=@{}; Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -All | ForEach-Object { $app[[string]$_.InstanceID]=$_ }; "
     "$svc=@{}; Get-NetFirewallServiceFilter -PolicyStore ActiveStore -All | ForEach-Object { $svc[[string]$_.InstanceID]=$_ }; "
     "$ifc=@{}; Get-NetFirewallInterfaceFilter -PolicyStore ActiveStore -All | ForEach-Object { $ifc[[string]$_.InstanceID]=$_ }; "
-    "@($rules.Keys | ForEach-Object { $r=$rules[$_]; [pscustomobject]@{Name=[string]$r.Name;"
+    "$list=@($rules.Keys | ForEach-Object { $r=$rules[$_]; [pscustomobject]@{Name=[string]$r.Name;"
     "Display=[string]$r.DisplayName;Profile=[string]$r.Profile;Owner=[string]$r.Owner;"
     "Package=[string]$app[$_].Package;"
     "Protocol=[string]$port[$_].Protocol;LocalPort=(@($port[$_].LocalPort) -join ',');"
     "Remote=(@($addr[$_].RemoteAddress) -join ',');LocalAddress=(@($addr[$_].LocalAddress) -join ',');Program=[string]$app[$_].Program;"
     "Service=[string]$svc[$_].Service;Interface=(@($ifc[$_].InterfaceAlias) -join ',');"
-    "HasPort=($null -ne $port[$_]);HasApp=($null -ne $app[$_]);HasSvc=($null -ne $svc[$_])} }) | "
-    "ConvertTo-Json -Compress")
+    "HasPort=($null -ne $port[$_]);HasApp=($null -ne $app[$_]);HasSvc=($null -ne $svc[$_])} }); "
+    "$profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { [pscustomobject]@{"
+    "Name=[string]$_.Name;Enabled=[string]$_.Enabled;DefaultInboundAction=[string]$_.DefaultInboundAction} }); "
+    "[pscustomobject]@{Rules=$list;Profiles=$profiles} | ConvertTo-Json -Compress -Depth 4")
 
 YES, NO = "yes", "no"
 
@@ -349,24 +350,49 @@ class FirewallUnreadable(Exception):
         self.denied = "access is denied" in low or "access denied" in low or "permissiondenied" in low
 
 
+def profile_problems(profiles: List[Dict[str, Any]]) -> List[str]:
+    """One message per firewall profile (ActiveStore) that is off or allows inbound connections by default.
+    ``NotConfigured`` means the Windows default (on, inbound blocked) and is fine."""
+    out = []
+    for p in profiles:
+        name = str(p.get("Name") or "?")
+        en = str(p.get("Enabled") or "").strip().lower()
+        act = str(p.get("DefaultInboundAction") or "").strip().lower()
+        if en == "false" or act == "allow":
+            out.append("the %s firewall profile is %s; fix it with: Set-NetFirewallProfile -Profile %s -Enabled True "
+                       "-DefaultInboundAction Block"
+                       % (name, "off" if en == "false" else "set to allow inbound connections", name))
+    return out
+
+
+def read_firewall_full() -> Tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]], Optional[str]]:
+    """(rules, profiles, None) or (None, None, reason). See :func:`read_firewall` for the rules; ``profiles`` is
+    the list of {Name, Enabled, DefaultInboundAction} of the ActiveStore (an empty list is an unreadable read)."""
+    rc, out, err = _run(_psq(FIREWALL_PS))
+    if rc != 0:
+        return None, None, (_oneline(err) or "firewall query failed (rc=%s)" % rc)
+    data = _json(out)
+    if not isinstance(data, dict) or "Rules" not in data:
+        return None, None, "firewall query returned unreadable output"
+    profiles = [p for p in _as_list(data.get("Profiles")) if isinstance(p, dict)]
+    if not profiles:
+        return None, None, "firewall query returned no firewall profiles"
+    rules = []
+    for r in _as_list(data.get("Rules")):
+        if isinstance(r, dict):
+            r["Reach"] = reach(r)
+            if r["Reach"] != NO:
+                rules.append(r)
+    return rules, profiles, None
+
+
 def read_firewall() -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
     """Every enabled inbound allow rule that can (``Reach`` = yes) or maybe can (``Reach`` = unknown) let 3389 in.
 
     Each rule: Name, Display, Profile, Owner, Protocol, LocalPort, Remote, Program, Service, Interface, Reach.
     Returns (None, reason) when the rules cannot be read (any failed query counts: nothing is guessed)."""
-    rc, out, err = _run(_psq(FIREWALL_PS))
-    if rc != 0:
-        return None, (_oneline(err) or "firewall query failed (rc=%s)" % rc)
-    data = _json(out)
-    if data is None and out.strip():
-        return None, "firewall query returned unreadable output"
-    rules = []
-    for r in _as_list(data):
-        if isinstance(r, dict):
-            r["Reach"] = reach(r)
-            if r["Reach"] != NO:
-                rules.append(r)
-    return rules, None
+    rules, _profiles, why = read_firewall_full()
+    return rules, why
 
 
 def read_tailscale_adapter() -> Optional[bool]:
@@ -467,25 +493,28 @@ def _rule_label(r: Dict[str, str]) -> str:
 
 def _firewall_check(elev: str) -> Dict[str, Any]:
     """The firewall check: every enabled inbound allow rule that can reach 3389 (TCP or UDP) except ours."""
-    rules, fwhy = read_firewall()
+    rules, profiles, fwhy = read_firewall_full()
     if rules is None:
         if FirewallUnreadable(fwhy or "").denied:   # only a denied read needs the elevated prompt
             return _chk("firewall", "warn", "firewall not checked (needs an administrator prompt): " + (fwhy or ""),
                         "run in an elevated prompt: " + _elev_hint(["doctor"]))
         return _chk("firewall", "warn", "could not read firewall rules: " + (fwhy or ""),
                     "run doctor again; if it persists, check PowerShell works")
+    pprob = profile_problems(profiles or [])
+    if pprob:
+        return _chk("firewall", "FAIL", "; ".join(pprob), "run in an elevated prompt: " + pprob[0].split("with: ", 1)[1])
     ours = [r for r in rules if r.get("Name") == RULE_NAME]
     others = [r for r in rules if r.get("Name") != RULE_NAME and r.get("Reach") != UNKNOWN]
     maybe = [r for r in rules if r.get("Name") != RULE_NAME and r.get("Reach") == UNKNOWN]
     # a rule bound to the Tailscale adapter cannot be reached from anywhere else
     outside = [r for r in others if not is_tailscale_only(r.get("Remote", "")) and not has_tailscale_interface(r)]
     bad = [r for r in outside if _has_public(r.get("Profile", ""))]
-    lan = [r for r in outside if r not in bad]
+    lan = [r for r in outside if r not in bad]   # Domain/Private only: judged the same way, but setup cannot trim them
     mine_open = [r for r in ours if not is_tailscale_only(r.get("Remote", ""))]
     if bad or mine_open:
         return _chk("firewall", "FAIL", "rule(s) let RDP (3389) in on the Public profile from anywhere: "
                     + ", ".join(_rule_label(r) for r in bad + mine_open),
-                    "setup closes the Public profile of stock Remote Desktop rules and recreates ours (%s); "
+                    "setup removes the Public profile from stock Remote Desktop rules and recreates ours (%s); "
                     "disable any other listed rule yourself" % elev)
     if not ours:
         return _chk("firewall", "warn", 'rule "%s" not present' % RULE_DISPLAY, "setup adds it (%s)" % elev)
@@ -493,9 +522,10 @@ def _firewall_check(elev: str) -> Dict[str, Any]:
         return _chk("firewall", "warn", 'rule "%s" is not bound to the %s network adapter'
                     % (RULE_DISPLAY, TAILSCALE_ALIAS), "setup recreates it with the binding (%s)" % elev)
     if lan:
-        return _chk("firewall", "warn", "RDP also allowed outside the Tailscale range by: "
+        return _chk("firewall", "FAIL", "RDP (3389) is also allowed from outside the Tailscale range by: "
                     + ", ".join(_rule_label(r) for r in lan),
-                    "fine on a trusted home LAN; remove those rules if you want Tailscale only")
+                    "disable or limit those rules (Disable-NetFirewallRule / Set-NetFirewallRule -RemoteAddress %s); "
+                    "setup will not turn Remote Desktop on while they exist" % TAILSCALE_RANGE)
     if maybe:
         names = ", ".join(r.get("Display") or r.get("Name", "?") for r in maybe[:5])
         return _chk("firewall", "warn", "%d rule(s) could not be checked for port 3389 (some filters missing): %s%s"
@@ -643,6 +673,7 @@ def cmd_doctor(argv: List[str]) -> int:
     """``doctor [--json]``."""
     ap = argparse.ArgumentParser(prog="vobank_wake doctor")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--for-user", help=argparse.SUPPRESS)   # carried by the elevated command; not used here
     a = ap.parse_args(argv)
     if not _is_windows():
         msg = "The PC side of vobank-wake is Windows-only; run doctor on the Windows PC."
@@ -740,8 +771,10 @@ def _clean_name(v: Any) -> bool:
 
 
 def _current_user() -> str:
-    """The account this process runs as (the elevated account when elevated)."""
-    return os.environ.get("USERNAME") or getpass.getuser()
+    """The account this process runs as, ``DOMAIN\\user`` (the elevated account when elevated)."""
+    user = os.environ.get("USERNAME") or getpass.getuser()
+    dom = os.environ.get("USERDOMAIN")
+    return "%s\\%s" % (dom, user) if dom else user
 
 
 def _plan_logon(project: str, editor: str, steps: List[Dict[str, Any]], warns: List[str]) -> None:
@@ -762,13 +795,15 @@ def _plan_logon(project: str, editor: str, steps: List[Dict[str, Any]], warns: L
         warns.append("%s; left unchanged" % cwhy)
         steps.append({"id": "run_entry", "title": "unknown: run_entry", "old": {"value": UNKNOWN}, "ops": []})
     elif cur == cmdline:
-        steps.append({"id": "run_entry", "title": "logon entry already set", "old": {"value": None}, "ops": []})
+        steps.append({"id": "run_entry", "title": "logon entry already set",
+                      "old": {"value": None, "wrote": cmdline}, "ops": []})
     elif cur is not None and not RUN_VALUE_RE.fullmatch(cur):
         warns.append("the existing logon entry %s is not of a form this tool can restore; left unchanged" % RUN_VALUE)
         steps.append({"id": "run_entry", "title": "unknown: run_entry", "old": {"value": UNKNOWN}, "ops": []})
     else:
         steps.append({"id": "run_entry", "title": "logon entry %s -> %s" % (RUN_VALUE, cmdline),
-                      "old": {"value": cur}, "ops": [_reg_op("HKCU", RUN_KEY, RUN_VALUE, cmdline)]})
+                      "old": {"value": cur, "wrote": cmdline},
+                      "ops": [_reg_op("HKCU", RUN_KEY, RUN_VALUE, cmdline)]})
 
 
 def build_plan(project: Optional[str], editor: str, strict: bool = True,
@@ -835,7 +870,9 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
             "then run setup again" % TAILSCALE_ALIAS if ts_adapter is False else
             "could not check for the '%s' network adapter; install Tailscale first and try again" % TAILSCALE_ALIAS))
     else:
+        nref = sum(w.startswith(REFUSED) for w in warns)
         blockers = _plan_firewall(steps, warns, strict)
+        profile_refused = sum(w.startswith(REFUSED) for w in warns) > nref
         deny, dwhy = _reg_state("HKLM", TS_KEY, "fDenyTSConnections")
         nla, nwhy = _reg_state("HKLM", RDP_TCP_KEY, "UserAuthentication")
         ops = []
@@ -846,7 +883,9 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
             ops.append(_reg_op("HKLM", TS_KEY, "fDenyTSConnections", 0))
         if nla != UNKNOWN and nla != 1:
             ops.append(_reg_op("HKLM", RDP_TCP_KEY, "UserAuthentication", 1))
-        if blockers:
+        if profile_refused:
+            pass   # the refusal naming the firewall profile has been added by _plan_firewall
+        elif blockers:
             lines = ["  %s\n    disable: Disable-NetFirewallRule -Name %s\n    or limit: Set-NetFirewallRule -Name %s "
                      "-RemoteAddress %s" % (_rule_label(r), _q(r.get("Name", "")), _q(r.get("Name", "")),
                                             TAILSCALE_RANGE) for r in blockers]
@@ -861,11 +900,12 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
     if project:
         me = _current_user()
         if invoker and invoker.lower() != me.lower():
-            warns.append(REFUSED + "the sign-in entry would be written for the elevated account %s, but the command "
-                         "was started by %s; it is skipped. Run `python -m vobank_wake setup --project <folder> "
-                         "--logon-only` once more WITHOUT elevation, as %s" % (me, invoker, invoker))
+            warns.append(REFUSED + "the sign-in entry would be written for the elevated account %s, but setup was "
+                         "started by %s (--for-user); it is skipped. Run `python -m vobank_wake setup --logon-only "
+                         "--project <folder>` WITHOUT elevation, as %s" % (me, invoker, invoker))
         else:
-            warns.append("the sign-in entry is written for the account %s" % me)
+            warns.append("the sign-in entry is written for the account %s%s" % (
+                me, "" if invoker else " (no --for-user given: assuming this is the account that should sign in)"))
             _plan_logon(project, editor, steps, warns)
     else:
         warns.append("no --project given; the logon entry is not set")
@@ -875,13 +915,17 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
 def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) -> List[Dict[str, Any]]:
     """Firewall steps: our Tailscale-only rule (bound to the Tailscale adapter) and the stock RDP rules' Public
     profile. Fails closed: an unreadable firewall stops setup (strict) instead of being treated as empty."""
-    rules, fwhy = read_firewall()
+    rules, profiles, fwhy = read_firewall_full()
     if rules is None:
         msg = "could not read the firewall rules (%s)" % fwhy
         if strict:
             raise SetupError(msg + "; setup stops without changing anything. Run it from an elevated prompt")
         warns.append(msg + "; the firewall steps are not shown in this dry run")
         return []
+    pprob = profile_problems(profiles or [])
+    if pprob:
+        warns.append(REFUSED + "Remote Desktop is not turned on: " + "; ".join(pprob)
+                     + " (run it in an elevated PowerShell, then run setup again)")
     if not any(r.get("Name") == RULE_NAME and is_tailscale_only(r.get("Remote", "")) and has_tailscale_interface(r)
                for r in rules):
         steps.append({
@@ -901,24 +945,19 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
                 warns.append("firewall rule %s has an unexpected name or profile (%r); left unchanged"
                              % (r["Name"], r.get("Profile")))
                 continue
-            keep = [p for p in ("Domain", "Private") if prof.lower() in ("any", "all") or p.lower() in prof.lower()]
+            # our Tailscale-only rule replaces them: a stock rule left on any profile would let the LAN in
             entries[r["Name"]] = {"profile": prof, "enabled": True}
-            if keep:
-                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Profile %s" % (_q(r["Name"]), ",".join(keep)))))
-            else:
-                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Enabled False" % _q(r["Name"]))))
+            ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Enabled False" % _q(r["Name"]))))
         if entries:
             steps.append({"id": "fw_stock", "title": "stock Remote Desktop firewall rules (TCP and UDP): "
-                                                     "not on the Public profile",
+                                                     "disabled (the Tailscale-only rule replaces them)",
                           "old": {"rules": entries}, "ops": ops})
-    return [r for r in rules if r.get("Name") != RULE_NAME and not r.get("Name", "").startswith("RemoteDesktop-")
+    # stock and third-party rules are judged the same way (reach); what blocks is whatever still reaches 3389 from
+    # outside Tailscale once setup has disabled the enabled stock rules
+    return [r for r in rules if r.get("Name") != RULE_NAME
             and r.get("Reach") == YES and not is_tailscale_only(r.get("Remote", ""))
-            and not has_tailscale_interface(r)]
-
-
-# Where the individual items of a step live in its record: a key holding {name: value}, or None when the keys of
-# the step itself are the items (one registry value each).
-ITEM_KEYS: Dict[str, Optional[str]] = {"wake_magic": "adapters", "wake_device": "devices", "fw_stock": "rules"}
+            and not has_tailscale_interface(r)
+            and not (r.get("Name", "").startswith("RemoteDesktop-") and r in stock)]
 
 
 def merge_step(sid: str, old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
@@ -932,6 +971,8 @@ def merge_step(sid: str, old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, 
     for k, v in src.items():
         if k not in dst or (isinstance(dst[k], str) and dst[k] == UNKNOWN and v != UNKNOWN):
             dst[k] = copy.deepcopy(v)
+    if sid == "run_entry" and new.get("wrote") is not None:
+        dst["wrote"] = new["wrote"]   # the entry now holds the latest value written; the old value stays the first
     return out
 
 
@@ -993,6 +1034,8 @@ def _elevated_command(args: List[str]) -> Tuple[str, str]:
     that text through ``Start-Process -ArgumentList '/d', '/k', '<text>'`` with every single-quote character doubled.
     ``cmd /d /k`` (no AutoRun) keeps the new window open so the output can be read. SetupError for a value with a double quote."""
     root = _package_root()
+    if args and args[0] in ("doctor", "setup") and "--for-user" not in args:
+        args = list(args) + ["--for-user", _current_user()]   # captured before elevation, by the caller
     if '"' in root or "%" in root:
         raise SetupError("the plugin folder path cannot be put into a command line: %s" % root)
     full = [sys.executable, "-E", "-s", "-m", "vobank_wake"] + list(args)
@@ -1036,28 +1079,46 @@ def _logon_where() -> str:
 
 def validate_logon_undo(doc: Any) -> List[str]:
     """The HKCU record is writable by the user, so it is accepted only in the minimal form
-    ``{"run_entry": {"value": <old Run value>}}``: any other key is refused."""
+    ``{"run_entry": {"value": <old Run value>, "wrote": <value setup wrote>}}`` (``wrote`` optional in records of
+    older versions): any other key is refused."""
     if not isinstance(doc, dict) or set(doc) != {"run_entry"}:
         return ["the record must hold only a run_entry (found: %s)"
                 % (", ".join(sorted(map(str, doc))) if isinstance(doc, dict) else "not an object")]
     st = doc["run_entry"]
-    if not isinstance(st, dict) or set(st) != {"value"}:
-        return ["run_entry must hold only a value"]
+    if not isinstance(st, dict) or set(st) not in ({"value"}, {"value", "wrote"}):
+        return ["run_entry must hold only a value and the value written"]
     v = st["value"]
     if not (v is None or v == UNKNOWN or (isinstance(v, str) and RUN_VALUE_RE.fullmatch(v))):
         return ["run_entry: the old logon entry is not of the form \"program.exe\" [\"argument\" ...]"]
+    w = st.get("wrote")
+    if not (w is None or (isinstance(w, str) and RUN_VALUE_RE.fullmatch(w))):
+        return ["run_entry: the logon entry written is not of the form \"program.exe\" [\"argument\" ...]"]
     return []
 
 
 def build_logon_undo_ops(doc: Dict[str, Any]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
     """Inverse operations for a VALIDATED logon-only record: the HKCU Run entry of this tool and nothing else."""
-    old = doc["run_entry"]["value"]
+    return _run_entry_undo(doc["run_entry"]["value"], doc["run_entry"].get("wrote"))
+
+
+def _run_entry_undo(old: Any, wrote: Optional[str]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """Undo of the Run entry: restore ``old`` only while the entry still equals ``wrote``, the value THIS record's
+    setup wrote (a record without it comes from an older version and restores as before). Anything else was
+    changed by someone since (maybe the other record), so it is left alone with a warning."""
     if old == UNKNOWN:
         return [], ["skipped the logon entry: its old value was unknown (setup did not change it)"]
+    if wrote is not None:
+        try:
+            cur = REG.get("HKCU", RUN_KEY, RUN_VALUE)
+        except OSError as e:
+            return [], ["skipped the logon entry: cannot read it (%s)" % e]
+        if cur != wrote:
+            return [], ["left the logon entry %s as it is: it is no longer the value this record's setup wrote "
+                        "(now: %s); another setup or undo changed it" % (RUN_VALUE, cur if cur is not None else "missing")]
     return [("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, old))], []
 
 
-def save_logon_undo(old: Any) -> None:
+def save_logon_undo(old: Any, wrote: Optional[str] = None) -> None:
     """Write the minimal HKCU record before the Run entry is changed. An existing valid record keeps the first
     known old value; an invalid one is never overwritten (SetupError)."""
     raw = REG.get("HKCU", UNDO_KEY, LOGON_UNDO_VALUE)
@@ -1071,8 +1132,12 @@ def save_logon_undo(old: Any) -> None:
                              "deliberately with: reg delete \"HKCU\\%s\" /v %s"
                              % (_logon_where(), UNDO_KEY, LOGON_UNDO_VALUE))
         if prev["run_entry"]["value"] != UNKNOWN:
-            return
-    REG.set("HKCU", UNDO_KEY, LOGON_UNDO_VALUE, json.dumps({"run_entry": {"value": old}}))
+            old = prev["run_entry"]["value"]   # the first known old value stays; wrote is always the latest
+            wrote = wrote if wrote is not None else prev["run_entry"].get("wrote")
+    rec = {"value": old}
+    if wrote is not None:
+        rec["wrote"] = wrote
+    REG.set("HKCU", UNDO_KEY, LOGON_UNDO_VALUE, json.dumps({"run_entry": rec}))
 
 
 def undo_logon_only(dry_run: bool) -> int:
@@ -1150,7 +1215,7 @@ def _setup_logon_only(a: argparse.Namespace) -> int:
             print("cancelled, nothing changed.")
             return 1
     try:
-        save_logon_undo(todo[0]["old"]["value"])
+        save_logon_undo(todo[0]["old"]["value"], todo[0]["old"].get("wrote"))
     except (OSError, ValueError, SetupError) as e:
         print("error: cannot save the undo record, so nothing was changed: %s" % e)
         return 1
@@ -1166,12 +1231,14 @@ def _setup_logon_only(a: argparse.Namespace) -> int:
 def _firewall_still_open() -> Optional[str]:
     """Re-read the firewall (ActiveStore, so Group Policy copies count) after the local edits: a reason string when
     any rule can still let 3389 in from outside Tailscale (or the firewall cannot be read), else None."""
-    rules, why = read_firewall()
+    rules, profiles, why = read_firewall_full()
     if rules is None:
         return "could not re-read the firewall (%s), Remote Desktop is not turned on" % why
+    pprob = profile_problems(profiles or [])
+    if pprob:
+        return "; ".join(pprob) + "; Remote Desktop is not turned on"
     bad = [r for r in rules if r.get("Name") != RULE_NAME and r.get("Reach") == YES
-           and not is_tailscale_only(r.get("Remote", "")) and not has_tailscale_interface(r)
-           and (not r.get("Name", "").startswith("RemoteDesktop-") or _has_public(r.get("Profile", "")))]
+           and not is_tailscale_only(r.get("Remote", "")) and not has_tailscale_interface(r)]
     if bad:
         return ("after the firewall changes, rule(s) can still let port 3389 in from outside Tailscale (a rule from "
                 "Group Policy must be changed in the policy): " + "; ".join(_rule_label(r) for r in bad)
@@ -1187,6 +1254,7 @@ def cmd_setup(argv: List[str]) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--logon-only", action="store_true")
+    ap.add_argument("--for-user", help="the account that started setup (set by the printed elevated command)")
     a = ap.parse_args(argv)
     if not _is_windows():
         print("setup is Windows-only.")
@@ -1209,7 +1277,7 @@ def cmd_setup(argv: List[str]) -> int:
         return 2
     try:
         steps, warns = build_plan(a.project, a.editor, strict=not (a.dry_run and not _is_admin()),
-                                  invoker=os.environ.get(USER_ENV) or None)
+                                  invoker=a.for_user or None)
     except SetupError as e:
         print("error: %s" % e)
         return 1
@@ -1347,9 +1415,11 @@ def validate_undo_steps(doc: Any, adapters: Optional[List[Dict[str, str]]]) -> T
                             and type(r.get("enabled")) is bool):
                         errs.append("fw_stock: bad rule entry %r" % (rn,))
         elif sid == "run_entry":
-            v = st.get("value")
+            v, w = st.get("value"), st.get("wrote")
             if not (v is None or v == UNKNOWN or (isinstance(v, str) and RUN_VALUE_RE.fullmatch(v))):
                 errs.append("run_entry: the old logon entry is not of the form \"program.exe\" [\"argument\" ...]")
+            elif not (w is None or (isinstance(w, str) and RUN_VALUE_RE.fullmatch(w))) or set(st) - {"value", "wrote"}:
+                errs.append("run_entry: the logon entry written is not of the form \"program.exe\" [\"argument\" ...]")
         else:
             errs.append("unknown step %r" % sid)
         if errs:
@@ -1397,13 +1467,14 @@ def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None) \
         ops.append(("restore firewall rule %s" % rn, _cmd_op(_ps(
             "Set-NetFirewallRule -Name %s -Profile %s -Enabled %s"
             % (_q(rn), r["profile"], "True" if r["enabled"] else "False")))))
-    old_run = st.get("run_entry", {}).get("value") if "run_entry" in st else None
     if "run_entry" in (skipped or ()):
         pass   # an invalid record of the old logon entry: leave the entry as it is
-    elif old_run == UNKNOWN:
-        warns.append("skipped the logon entry: its old value was unknown (setup did not change it)")
+    elif "run_entry" in st:
+        rops, rwarns = _run_entry_undo(st["run_entry"].get("value"), st["run_entry"].get("wrote"))
+        ops += rops
+        warns += rwarns
     else:
-        ops.append(("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, old_run)))
+        ops.append(("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, None)))
     return ops, warns
 
 

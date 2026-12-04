@@ -20,6 +20,11 @@ def fixture(name):
         return f.read()
 
 
+def stock_rules(profile):
+    """The two stock Remote Desktop rules (TCP and UDP) with the given profile list."""
+    return [dict(r, Profile=profile) for r in json.loads(fixture("firewall.json"))]
+
+
 class FakeReg:
     """Dict-backed registry."""
 
@@ -46,9 +51,12 @@ class FakeSystem:
         self.adapters = adapters if adapters is not None else fixture("adapters.json")
         self.armed = fixture("wake_armed.txt").splitlines() if armed is None else armed
         self.wol = wol
-        self.rules = json.loads(fixture("firewall.json")) if rules is None else rules
+        self.rules = stock_rules("Public") if rules is None else rules
         self.tailscale = tailscale
         self.ts_adapter = ts_adapter
+        self.profiles = [{"Name": n, "Enabled": "True", "DefaultInboundAction": "NotConfigured"}
+                         for n in ("Domain", "Private", "Public")]
+        self.disabled = []   # stock rules turned off (the query lists enabled rules only)
         self.calls = []
         self.changes = []  # argv of every changing command
 
@@ -85,7 +93,7 @@ class FakeSystem:
             return 0, json.dumps({"WakeOnMagicPacket": self.wol, "WakeOnPattern": "Enabled",
                                   "AllowComputerToTurnOffDevice": "Enabled"}), ""
         if "Get-NetFirewallPortFilter" in script:
-            return 0, json.dumps(self.rules), ""
+            return 0, json.dumps({"Rules": self.rules, "Profiles": self.profiles}), ""
         # changes
         self.changes.append(argv)
         if script.startswith("Set-NetAdapterPowerManagement"):
@@ -101,10 +109,15 @@ class FakeSystem:
             name = script.split("'")[1]
             for r in self.rules:
                 if r["Name"] == name:
-                    if "-Enabled False" in script:
+                    if "-Enabled False" in script and "-Profile" not in script:
+                        self.disabled.append(r)
                         self.rules = [x for x in self.rules if x is not r]
                     elif "-Profile" in script:
                         r["Profile"] = script.split("-Profile ")[1].split(" ")[0]
+            if "-Enabled True" in script:
+                for r in [x for x in self.disabled if x["Name"] == name]:
+                    self.disabled.remove(r)
+                    self.rules.append(r)
         return 0, "", ""
 
 
@@ -169,7 +182,7 @@ class SetupTests(Base):
         self.assertIn(ps("New-NetFirewallRule -Name 'vobank-wake-rdp-tailscale' -DisplayName "
                          "'vobank-wake RDP via Tailscale' -Direction Inbound -Action Allow -Protocol TCP "
                          "-LocalPort 3389 -RemoteAddress 100.64.0.0/10 -InterfaceAlias 'Tailscale' -Profile Any"), ch)
-        self.assertIn(ps("Set-NetFirewallRule -Name 'RemoteDesktop-UserMode-In-TCP' -Profile Domain,Private"), ch)
+        self.assertIn(ps("Set-NetFirewallRule -Name 'RemoteDesktop-UserMode-In-TCP' -Enabled False"), ch)   # Public only
         k = ("HKLM", P.POWER_KEY, "HiberbootEnabled")
         self.assertEqual(self.reg.data[k], 0)
         self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 0)
@@ -218,7 +231,7 @@ class SetupTests(Base):
         self.assertEqual(doc["steps"]["fast_startup"]["HiberbootEnabled"], 1)
         self.assertEqual(doc["steps"]["wake_magic"], {"adapters": {"Ethernet 2": "Disabled"}})
         self.assertEqual(doc["steps"]["rdp"], {"fDenyTSConnections": 1, "UserAuthentication": 0})
-        self.assertEqual(doc["steps"]["fw_stock"]["rules"]["RemoteDesktop-UserMode-In-TCP"]["profile"], "Any")
+        self.assertEqual(doc["steps"]["fw_stock"]["rules"]["RemoteDesktop-UserMode-In-TCP"]["profile"], "Public")
         self.assertEqual(order[0][:2], (P.UNDO_KEY, P.UNDO_VALUE))   # first write of all: the record
         self.assertIsInstance(order[0][2], str)
 
@@ -402,8 +415,7 @@ class DoctorTests(Base):
         self.call("setup", "--yes", "--project", self.proj)
         rep = P.run_doctor()
         bad = [c for c in rep["checks"] if c["status"] != "ok"]
-        # only the informational "also allowed on the home LAN" warning remains (stock rule, Private/Domain)
-        self.assertEqual([(c["id"], c["status"]) for c in bad], [("firewall", "warn")])
+        self.assertEqual(bad, [])
 
     def test_doctor_is_read_only(self):
         self.call("doctor")
@@ -530,7 +542,7 @@ class FirewallTests(Base):
         self.call("setup", "--yes")
         self.sys.rules.append(self.rule(Name="Foreign", Display="Bound", Profile="Public", Interface="Tailscale"))
         fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
-        self.assertEqual(fw["status"], "warn")   # only the stock rules' home-LAN note, no FAIL
+        self.assertEqual(fw["status"], "ok")
         self.assertNotIn("Bound", fw["what"])
 
     def test_certain_public_rule_still_fails(self):
@@ -565,7 +577,7 @@ class FirewallTests(Base):
         self.assertIn("Allow-RDP-svc", fw["what"])
 
     def test_firewall_query_reads_the_active_store(self):
-        self.assertEqual(P.FIREWALL_PS.count("-PolicyStore ActiveStore"), 6)
+        self.assertEqual(P.FIREWALL_PS.count("-PolicyStore ActiveStore"), 7)
 
     def test_real_fixture_with_the_stock_rdp_rules_added(self):
         """The stock Windows 11 firewall plus the real RDP rules open on Public: exactly those are the FAIL."""
@@ -589,12 +601,15 @@ class FirewallTests(Base):
         rules, why = P.read_firewall()
         self.assertEqual([r["Name"] for r in rules], ["b"])
 
-    def test_setup_trims_public_on_tcp_and_udp_stock_rules(self):
-        self.call("setup", "--yes")
-        names = {r["Name"]: r["Profile"] for r in self.sys.rules}
-        self.assertEqual(names["RemoteDesktop-UserMode-In-TCP"], "Domain,Private")
-        self.assertEqual(names["RemoteDesktop-UserMode-In-UDP"], "Domain,Private")
-        self.assertEqual(len(self.read_undo()["steps"]["fw_stock"]["rules"]), 2)
+    def test_setup_disables_tcp_and_udp_stock_rules_and_turns_rdp_on(self):
+        self.sys.rules = stock_rules("Any")
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 0, out)   # the stock rules are disabled, the Tailscale-only rule replaces them
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 0)
+        self.assertFalse(any(r["Name"].startswith("RemoteDesktop-") for r in self.sys.rules))   # fake: disabled = gone
+        rec = self.read_undo()["steps"]["fw_stock"]["rules"]
+        self.assertEqual({n: v["profile"] for n, v in rec.items()},
+                         {"RemoteDesktop-UserMode-In-TCP": "Any", "RemoteDesktop-UserMode-In-UDP": "Any"})
 
     def test_doctor_flags_foreign_range_rule_on_public(self):
         self.call("setup", "--yes")
@@ -604,12 +619,12 @@ class FirewallTests(Base):
         self.assertEqual(fw["status"], "FAIL")
         self.assertIn("Dev ports", fw["what"])
 
-    def test_doctor_flags_foreign_lan_rule_as_warning(self):
+    def test_doctor_flags_foreign_lan_rule_as_fail(self):
         self.call("setup", "--yes")
         self.sys.rules.append(self.rule(Name="Foreign", Display="Lan thing", Profile="Private", LocalPort="Any",
                                         Protocol="Any"))
         fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
-        self.assertEqual(fw["status"], "warn")
+        self.assertEqual(fw["status"], "FAIL")   # any profile counts: setup refuses rdp for it too
         self.assertIn("Lan thing", fw["what"])
 
     def test_setup_warns_about_foreign_rules_it_does_not_touch(self):
@@ -872,13 +887,14 @@ class ElevatedAndProject(Base):
 
     def elevated(self, args, root=None, exe=None):
         with mock.patch.object(P, "_package_root", lambda: root or self.ROOT), \
-                mock.patch.object(P.sys, "executable", exe or self.EXE):
+                mock.patch.object(P.sys, "executable", exe or self.EXE), \
+                mock.patch.object(P, "_current_user", lambda: "PC\\alice"):
             return P._elevated_command(args)
 
     def test_elevated_command_changes_folder_itself_and_quotes_every_argument(self):
         ps, cmdline = self.elevated(["setup", "--project", self.PROJ, "--yes"])
         want = ('cd /d "C:\\Users\\O\'Brien\\my plugins & (x)\\wake" && "C:\\Program Files\\Python 3\\python.exe" '
-                '"-E" "-s" "-m" "vobank_wake" "setup" "--project" "C:\\My \'Proj\' & ^ <a> | b\\x" "--yes"')
+                '"-E" "-s" "-m" "vobank_wake" "setup" "--project" "C:\\My \'Proj\' & ^ <a> | b\\x" "--yes" "--for-user" "PC\\alice"')
         self.assertEqual(cmdline, want)
         self.assertNotIn("-WorkingDirectory", ps)   # an elevated cmd would ignore it
         self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/k', '%s'"
@@ -893,7 +909,7 @@ class ElevatedAndProject(Base):
 
     def test_elevated_command_trailing_backslash_and_unsafe_paths(self):
         _, cmdline = self.elevated(["setup", "--project", "C:\\"])
-        self.assertTrue(cmdline.endswith('"--project" "C:\\\\"'))   # CommandLineToArgvW: backslashes doubled
+        self.assertIn('"--project" "C:\\\\" ', cmdline)   # CommandLineToArgvW: backslashes doubled
         with self.assertRaises(P.SetupError):
             self.elevated(["setup", "--project", 'C:\\a"b'])
         with self.assertRaises(P.SetupError):
@@ -1064,17 +1080,15 @@ class Round4(Base):
         self.assertIn("sign-in entry is written for the account alice", out)
 
     def test_other_elevated_account_skips_the_sign_in_entry(self):
-        with mock.patch.object(P, "_current_user", lambda: "admin2"), \
-                mock.patch.dict(os.environ, {P.USER_ENV: "alice"}):
-            rc, out = self.call("setup", "--yes", "--project", self.proj)
+        with mock.patch.object(P, "_current_user", lambda: "PC\\admin2"):
+            rc, out = self.call("setup", "--yes", "--project", self.proj, "--for-user", "PC\\alice")
         self.assertEqual(rc, 1)
         self.assertIn("--logon-only", out)
         self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
         self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 0)   # the rest ran
-        with mock.patch.object(P, "_current_user", lambda: "Alice"), \
-                mock.patch.dict(os.environ, {P.USER_ENV: "alice"}):   # same account (case-insensitive)
+        with mock.patch.object(P, "_current_user", lambda: "pc\\Alice"):   # same account (case-insensitive)
             self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")] = 1
-            self.assertEqual(self.call("setup", "--yes", "--project", self.proj)[0], 0)
+            self.assertEqual(self.call("setup", "--yes", "--project", self.proj, "--for-user", "PC\\alice")[0], 0)
         self.assertIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
 
     def test_logon_only_needs_no_admin_and_uses_hkcu(self):
@@ -1086,7 +1100,8 @@ class Round4(Base):
         self.assertEqual(self.sys.changes, [])
         self.assertNotIn(("HKCU", P.UNDO_KEY, P.UNDO_VALUE), self.reg.data)
         rec = json.loads(self.reg.data[("HKCU", P.UNDO_KEY, P.LOGON_UNDO_VALUE)])
-        self.assertEqual(rec, {"run_entry": {"value": None}})
+        self.assertEqual(rec, {"run_entry": {"value": None, "wrote": '"%s" "%s"' % (
+            DEVENV, os.path.join(self.proj, "game.sln"))}})
         rc, out = self.call("undo", "--logon-only")
         self.assertEqual(rc, 0, out)
         self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
@@ -1191,12 +1206,129 @@ class Round4(Base):
         self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # RDP not turned on
         self.assertEqual(self.reg.data[("HKLM", P.RDP_TCP_KEY, "UserAuthentication")], 0)
 
-    def test_launchers_export_the_user(self):
+    def test_launchers_no_longer_export_the_user(self):
         root = os.path.join(os.path.dirname(__file__), "..", "launcher")
-        for name, cd in (("vobank-wake", 'cd "$here"'), ("vobank-wake.cmd", "cd /d")):
+        for name in ("vobank-wake", "vobank-wake.cmd"):
             with open(os.path.join(root, name), encoding="utf-8") as f:
-                text = f.read()
-            self.assertLess(text.index("VOBANK_WAKE_USER"), text.index(cd), name)
+                self.assertNotIn("VOBANK_WAKE_USER", f.read(), name)
+
+    def test_non_admin_setup_and_doctor_print_for_user_quoted(self):
+        self.admin = False
+        with mock.patch.object(P, "_current_user", lambda: "PC\\alice"):
+            rc, out = self.call("setup", "--project", self.proj)
+            self.assertEqual(rc, 2)
+            self.assertIn('"--for-user" "PC\\alice"', out)
+            ps, _ = P._elevated_command(["doctor"])
+            self.assertIn('"--for-user" "PC\\alice"', ps)
+
+    def test_elevated_setup_without_for_user_proceeds_and_prints_the_account(self):
+        with mock.patch.object(P, "_current_user", lambda: "PC\\admin2"):
+            rc, out = self.call("setup", "--yes", "--project", self.proj)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("written for the account PC\\admin2", out)
+
+    def test_doctor_accepts_for_user(self):
+        self.assertIn(self.call("doctor", "--for-user", "PC\\alice")[0], (0, 1))
+
+    # ---- firewall profiles
+    def profile(self, name, **kw):
+        for p in self.sys.profiles:
+            if p["Name"] == name:
+                p.update(kw)
+
+    def test_profile_disabled_fails_doctor_and_refuses_rdp(self):
+        self.profile("Private", Enabled="False")
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "FAIL")
+        self.assertIn("Private", fw["what"])
+        self.assertIn("Set-NetFirewallProfile -Profile Private -Enabled True -DefaultInboundAction Block", fw["fix"])
+        rc, out = self.call("setup", "--yes", "--project", self.proj)
+        self.assertEqual(rc, 1)
+        self.assertIn("Set-NetFirewallProfile -Profile Private -Enabled True -DefaultInboundAction Block", out)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # rdp step not run
+        self.assertEqual(self.sys.wol, "Enabled")   # the rest ran
+
+    def test_profile_default_allow_refuses_and_notconfigured_is_fine(self):
+        self.profile("Public", DefaultInboundAction="Allow")
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("-Profile Public", out)
+        self.profile("Public", DefaultInboundAction="NotConfigured", Enabled="NotConfigured")
+        self.assertEqual(self.call("setup", "--yes")[0], 0)
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "ok")
+
+    def test_profiles_are_read_in_the_same_query(self):
+        self.assertIn("Get-NetFirewallProfile -PolicyStore ActiveStore", P.FIREWALL_PS)
+        _, profiles, why = P.read_firewall_full()
+        self.assertEqual([p["Name"] for p in profiles], ["Domain", "Private", "Public"])
+
+    # ---- stock rules judged like any other rule
+    def test_stock_rule_on_private_blocks_rdp_like_a_foreign_one(self):
+        self.sys.rules = stock_rules("Domain,Private")
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("refused", out)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "FAIL")
+
+    # ---- run entry ownership between the two records
+    def entry(self):
+        return self.reg.data.get(("HKCU", P.RUN_KEY, P.RUN_VALUE))
+
+    def second_project(self):
+        d = os.path.join(self.tmp.name, "proj2")
+        os.makedirs(d)
+        open(os.path.join(d, "other.sln"), "w").close()
+        return d
+
+    def run_orders(self, first, second, undo_order):
+        """first/second: 'full' or 'logon'; undo_order: list of 'full'/'logon' (the two records are A=first, B=second)."""
+        proj2 = self.second_project()
+
+        def setup(kind, proj):
+            args = ["setup", "--yes", "--project", proj] + (["--logon-only"] if kind == "logon" else [])
+            self.admin = kind == "full"
+            self.assertEqual(self.call(*args)[0], 0)
+
+        def undo(kind):
+            self.admin = kind == "full"
+            return self.call("undo", *(["--logon-only"] if kind == "logon" else []))
+
+        setup(first, self.proj)
+        setup(second, proj2)
+        # the second setup replaced the entry (a different project), so each record wrote its own value
+        out = ""
+        for k in undo_order:
+            rc, o = undo(k)
+            out += o
+        return out
+
+    def test_two_records_undone_in_reverse_order_restore_the_original(self):
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = OLD_RUN
+        for first, second in (("full", "logon"), ("logon", "full")):
+            self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = OLD_RUN
+            self.setUp()
+            self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = OLD_RUN
+            self.run_orders(first, second, [second, first])
+            self.assertEqual(self.entry(), OLD_RUN, (first, second))
+
+    def test_two_records_undone_in_setup_order_leave_the_entry_with_a_warning(self):
+        for first, second in (("full", "logon"), ("logon", "full")):
+            self.setUp()
+            self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = OLD_RUN
+            out = self.run_orders(first, second, [first, second])
+            self.assertIn("no longer the value this record's setup wrote", out)
+            self.assertNotIn(self.entry(), (None,))   # never silently deleted
+            self.assertIn(self.entry(), (OLD_RUN, '"%s" "%s"' % (DEVENV, os.path.join(self.proj, "game.sln"))))
+
+    def test_undo_leaves_an_entry_someone_else_changed(self):
+        self.call("setup", "--yes", "--project", self.proj)
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = '"C:\\other\\x.exe" "y"'
+        rc, out = self.call("undo")
+        self.assertIn("left the logon entry", out)
+        self.assertEqual(self.entry(), '"C:\\other\\x.exe" "y"')
 
 
 class RealAdminFirewall(unittest.TestCase):

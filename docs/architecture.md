@@ -32,7 +32,7 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      power management "allow this device to wake the computer" (`powercfg /devicequery wake_armed`); fast startup
      (`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\HiberbootEnabled`); RDP on (`fDenyTSConnections`)
      with NLA (`...\WinStations\RDP-Tcp\UserAuthentication=1`); firewall: no rule lets 3389 in from anywhere but
-     100.64.0.0/10 (and the stock "Remote Desktop" group rules are off for Public); Tailscale installed and up
+     100.64.0.0/10 (and the stock "Remote Desktop" rules are off); Tailscale installed and up
      (`tailscale ip -4`); the logon entry for Visual Studio; BIOS items it cannot read are listed as manual steps.
    - setup (needs an elevated prompt; refuses otherwise with the exact command to run): saves every value it changes as one REG_SZ JSON value
      `HKLM\SOFTWARE\Vobank\vobank-wake` `undo` (administrators only can create or write there, so a non-admin cannot
@@ -40,7 +40,7 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      checked against an allowlist) BEFORE changing it, then enables wake on the wired NIC, turns fast startup
      off, turns RDP on with NLA, adds the firewall rule "vobank-wake RDP via Tailscale" (TCP 3389, remote
      100.64.0.0/10, `-InterfaceAlias Tailscale`, profiles any; the RDP and firewall steps are refused while no
-     `Tailscale` adapter exists) and disables the Public profile of the stock RDP rules (TCP and UDP), writes the logon entry
+     `Tailscale` adapter exists) and turns the enabled stock RDP rules (TCP and UDP) off, writes the logon entry
      (HKCU Run "vobank-wake-open" → `devenv.exe "<solution or folder>"`, found via vswhere; or VS Code `code <folder>`).
      `--dry-run` prints every command without running it. Each step is idempotent.
    - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
@@ -52,12 +52,26 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      `{"run_entry": {"value": <old Run value>}}`. `undo --logon-only` reads only that value, refuses any other key
      (nothing changed), validates the old value against the Run allowlist and its operations can touch only the HKCU
      Run entry `vobank-wake-open`; it never reads the HKLM record, and the full `undo` never reads HKCU.
-   - Before turning RDP on, setup re-reads the firewall (ActiveStore, so Group Policy copies count) and refuses the RDP
-     step if any rule can still let 3389 in from outside Tailscale.
+   - Firewall rules are judged one way, by `reach()`, whether they are stock `RemoteDesktop-*` rules or someone else's.
+     Setup turns the enabled stock rules off (the Tailscale-only rule replaces them; undo turns them back on with
+     their old profiles). After that, any rule that still reaches 3389 from outside Tailscale, on any profile (Domain and Private included),
+     blocks the RDP step; setup re-reads the firewall (ActiveStore, so Group Policy copies count) to check, and doctor
+     reports the same rules as FAIL.
+   - The same read lists the firewall profiles (`Get-NetFirewallProfile -PolicyStore ActiveStore`). Doctor FAILs and
+     setup refuses the RDP step when a profile has Enabled=False or DefaultInboundAction=Allow (the message names
+     the profile and the fix, `Set-NetFirewallProfile -Profile <name> -Enabled True -DefaultInboundAction Block`);
+     `NotConfigured` means the Windows default (on, inbound blocked) and is fine.
+   - The sign-in entry belongs to the account that started setup. The elevated command printed by `setup` and `doctor`
+     carries `--for-user "<DOMAIN\user>"`, captured before elevation; if the elevated account differs, the entry is
+     skipped with a message to run `setup --logon-only --project ...` without elevation. Without `--for-user` (an admin
+     terminal opened by hand) setup proceeds and prints the account.
+   - Both undo records store the Run value they WROTE next to the old one; undo restores the old value only while the
+     entry still equals what that record wrote, otherwise it leaves the entry alone and warns (so two records, undone
+     in either order, end with the original entry or an entry left with a warning, never a silent wrong value).
    - The elevated command printed for non-admin runs changes folder itself (an elevated cmd starts in System32):
      `cd /d "<root>" && "<python>" "-E" ... ` with every argument double-quoted; a path with `"` or `%` is refused.
    - The firewall audit counts only rules that can reach Remote Desktop: inbound, enabled, Allow, not owner-scoped
-     (Owner SID) and not package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 or Any (a rule tied to a specific other program or service is not counted); read from the
+     (Owner SID) and not package rules, Program Any/svchost (not System), Service Any/TermService, LocalPort naming 3389 or Any (a rule tied to a specific other program or service is not counted); read from the
      ActiveStore (also GPO/MDM rules). It flags rules that can let Remote Desktop in, not every open port. A rule on the Tailscale adapter is fine; a rule whose filters are missing is
      "unknown" (warn). Only a rule that certainly reaches 3389 from outside Tailscale is a FAIL.
    - All system commands go through one runner (`_run(argv)`), so tests replace it with a fake and assert the argv.
@@ -70,7 +84,7 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI), accepted only when a TCP connect to
      100.100.100.100:53 succeeds within 1 s (a carrier CGNAT address is also in 100.64/10). IPv6 `--bind` is refused.
      At most 32 connections, 12 per client address (an extra one waits up to 2 s for a slot, then is closed), each with a 10 s overall deadline (slowloris). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
-     `ms-rd:`/`rdp://full%20address=s:<pc>` link), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
+     `rdp://full%20address=s:<pc>` link, built from the configured PC host), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
      PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
      `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
      over timestamp, nonce, method, path, body hash; nonces remembered 10 min; clock skew ±120 s) — reuse its `sign.js`
