@@ -948,7 +948,7 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
             "id": "fw_rule", "title": 'firewall rule "%s": TCP 3389 from %s on the %s adapter only'
                                       % (RULE_DISPLAY, TAILSCALE_RANGE, TAILSCALE_ALIAS),
             "old": {"name": RULE_NAME},
-            "ops": [_cmd_op(_ps("Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME))),
+            "ops": [_cmd_op(_ps("$r = Get-NetFirewallRule -Name %s -ErrorAction SilentlyContinue; if ($r) { $r | Remove-NetFirewallRule -ErrorAction Stop }; exit 0" % _q(RULE_NAME))),
                     _cmd_op(_ps("New-NetFirewallRule -Name %s -DisplayName %s -Direction Inbound -Action Allow "
                                 "-Protocol TCP -LocalPort 3389 -RemoteAddress %s -InterfaceAlias %s -Profile Any"
                                 % (_q(RULE_NAME), _q(RULE_DISPLAY), TAILSCALE_RANGE, _q(TAILSCALE_ALIAS))))]})
@@ -1503,7 +1503,7 @@ def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None) \
             else:
                 ops.append((title, _reg_op("HKLM", path, key, r[key])))
     ops.append(("remove our firewall rule", _cmd_op(_ps(
-        "Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME)))))
+        "$r = Get-NetFirewallRule -Name %s -ErrorAction SilentlyContinue; if ($r) { $r | Remove-NetFirewallRule -ErrorAction Stop }; exit 0" % _q(RULE_NAME)))))
     for rn, r in st.get("fw_stock", {}).get("rules", {}).items():
         ops.append(("restore firewall rule %s" % rn, _cmd_op(_ps(
             "Set-NetFirewallRule -Name %s -Profile %s -Enabled %s"

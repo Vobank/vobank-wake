@@ -118,7 +118,8 @@ class FakeSystem:
                                "Protocol": "TCP", "LocalPort": "3389", "Remote": P.TAILSCALE_RANGE,
                                "Program": "Any", "Service": "Any",
                                "Interface": "Tailscale" if "-InterfaceAlias 'Tailscale'" in script else "Any"})
-        elif script.startswith("Remove-NetFirewallRule"):
+        elif script.startswith("Remove-NetFirewallRule") or ("Remove-NetFirewallRule" in script
+                                                             and script.startswith("$r = Get-NetFirewallRule")):
             self.rules = [r for r in self.rules if r["Name"] != P.RULE_NAME]
         elif script.startswith("Set-NetFirewallRule"):
             name = script.split("'")[1]
@@ -1509,3 +1510,20 @@ class Round7Undo(unittest.TestCase):
         ops, _ = P.build_undo_ops({"steps": {"fast_startup": {"HiberbootEnabled": 1}}}) if P.build_undo_ops.__code__.co_argcount == 1 \
             else P.build_undo_ops({"steps": {"fast_startup": {"HiberbootEnabled": 1}}}, None)
         self.assertFalse(any("logon" in str(o[0]).lower() or P.RUN_VALUE in str(o) for o in ops))
+
+
+class RealPowerShellExitCodes(unittest.TestCase):
+    """The fake runner always answers rc 0; this checks with the real PowerShell that the removal command setup runs
+    before creating its rule exits 0 when the rule does not exist (a silenced error still made the old form exit 1,
+    which failed setup on every first run)."""
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_removing_an_absent_rule_exits_zero(self):
+        import subprocess
+        from vobank_wake import winpaths
+        ps = winpaths.system32() + r"\WindowsPowerShell\v1.0\powershell.exe"
+        cmd = ("$r = Get-NetFirewallRule -Name 'vobank-wake-test-no-such-rule' -ErrorAction SilentlyContinue; "
+               "if ($r) { $r | Remove-NetFirewallRule -ErrorAction Stop }; exit 0")
+        self.assertEqual(subprocess.run([ps, "-NoProfile", "-Command", cmd], capture_output=True).returncode, 0)
+        src = open(P.__file__, encoding="utf-8").read()
+        self.assertNotIn('"Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue"', src)
