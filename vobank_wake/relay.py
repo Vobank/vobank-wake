@@ -150,6 +150,12 @@ def write_private(path: Path, text: str) -> None:
         raise
 
 
+def _port_ok(v: Any) -> bool:
+    """A port number (int or digit string) from 1 to 65535."""
+    return not isinstance(v, bool) and isinstance(v, (int, str)) and str(v).strip().isdigit() \
+        and 1 <= int(v) <= 65535
+
+
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
     """Read the relay config; raises SystemExit with a clear message if it is missing or unusable."""
     p = path or config_path()
@@ -165,17 +171,21 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
         if "port" in cfg:
             cfg_port(cfg)
         rp = cfg.get("rdp_port")
-        if rp is not None and (isinstance(rp, bool) or not isinstance(rp, int) or not 1 <= rp <= 65535):
-            raise ValueError("rdp_port must be an integer from 1 to 65535, got %r" % (rp,))
+        if rp is not None:
+            if not _port_ok(rp):
+                raise ValueError("field rdp_port must be a number from 1 to 65535, got %r" % (rp,))
+            cfg["rdp_port"] = int(rp)   # "3390" (hand-edited) works as before
         for k in ("pc_host", "broadcast", "public_host"):
             if cfg.get(k) is not None and not isinstance(cfg[k], str):
-                raise ValueError("%s must be a string, got %r" % (k, cfg[k]))
+                raise ValueError("field %s must be a string, got %r" % (k, cfg[k]))
     except FileNotFoundError:
         raise SystemExit(f"no relay config at {p}: run `python -m vobank_wake relay init --mac <PC MAC>` first")
     except KeyError as e:
-        raise SystemExit(f"relay config {p} is not usable (missing field {e}); run `relay init --force` to create a new one")
+        raise SystemExit(f"relay config {p} is not usable (missing field {e}): add it, or run "
+                         "`relay init --mac <PC MAC>` (a new secret: the phone must be paired again)")
     except (OSError, ValueError, TypeError, AttributeError) as e:
-        raise SystemExit(f"relay config {p} is not usable ({e}); run `relay init --force` to create a new one")
+        raise SystemExit(f"relay config {p} is not usable ({e}): correct that field in the file, or run "
+                         "`relay init` (it drops an unusable optional field and keeps the secret)")
     return cfg
 
 
@@ -756,6 +766,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     secret = old["secret"] if keep else secrets.token_urlsafe(32)
     host = args.host or old.get("public_host") or tailscale_ipv4()
     cfg = dict(old)   # every field not given on the command line stays (rdp_port, bind, ...)
+    if cfg.get("rdp_port") is not None and not _port_ok(cfg["rdp_port"]):   # init always leaves a usable file
+        print(f"note: dropped the unusable field rdp_port={cfg.pop('rdp_port')!r} (default {RDP_PORT})", file=sys.stderr)
     cfg.update({"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
                 "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
                 "port": args.port or old_port, "public_host": host or ""})

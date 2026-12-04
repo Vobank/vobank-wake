@@ -744,7 +744,9 @@ class Round8(ServerCase):
         self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)      # new signature
         path.write_text("{ not json", encoding="utf-8")
         os.utime(str(path), ns=(0, 5_000_000_000))
-        self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 401)      # fail closed, not the old secret
+        import contextlib, io
+        with contextlib.redirect_stderr(io.StringIO()):   # the reload failure is reported once on stderr
+            self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 401)  # fail closed, not the old secret
         self.assertEqual(self.call("GET", "/api/status")[0], 401)
         self.write_cfg(path, new, 9_000_000_000)
         self.call("GET", "/api/status", secret=new)   # reload
@@ -936,3 +938,18 @@ class Round13(unittest.TestCase):
         self.assertEqual(env["PSModulePath"], os.path.join(r"C:\Windows\System32", "WindowsPowerShell", "v1.0", "Modules"))
         self.assertNotIn(r"C:\Users\u\bin", env["PATH"])
         self.assertEqual(env["USERNAME"], "u")
+
+
+class Round15(unittest.TestCase):
+    def test_hand_edited_string_rdp_port_still_works(self):
+        import tempfile
+        from vobank_wake import relay as R
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "r.json"
+            p.write_text(json.dumps({"mac": "04:7c:16:5a:9e:2e", "secret": "s" * 40, "rdp_port": "3390"}), encoding="utf-8")
+            self.assertEqual(R.load_config(p)["rdp_port"], 3390)
+            p.write_text(json.dumps({"mac": "04:7c:16:5a:9e:2e", "secret": "s" * 40, "rdp_port": "x"}), encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm:
+                R.load_config(p)
+            self.assertIn("field rdp_port", str(cm.exception.code))
+            self.assertNotIn("--force", str(cm.exception.code))
