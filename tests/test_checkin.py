@@ -207,34 +207,62 @@ class PollTests(Base):
 
     def test_poll_once_records_last_seen(self):
         c = self.cfg()
-        self.body = (msg("m1", "hi", 100) + "\n" + msg("m2", "wake-abcdefgh", 101)).encode()
+        self.body = (msg("m1", "hi", self.now - 1) + "\n" + msg("m2", "wake-abcdefgh", self.now)).encode()
         self.assertEqual(C.poll_once(c)["id"], "m2")
-        self.assertEqual((c["last_id"], c["last_msg_time"]), ("m2", 101))
+        self.assertEqual((c["last_id"], c["last_msg_time"]), ("m2", self.now))
         url, timeout, cap = self.gets[0]
         self.assertEqual((timeout, cap), (10, C.RESPONSE_CAP))
         self.assertTrue(url.startswith("https://"))
         self.assertIsNone(C.poll_once(c))            # the same body again: already handled
 
-    def test_http_get_size_cap_and_scheme(self):
-        class R:
-            def __init__(s, data): s.data = data
-            def read(s, n=-1): return s.data[:n]
+    def test_http_get_streams_complete_lines_up_to_cap(self):
+        import io as _io
+
+        class R(_io.BytesIO):
             def __enter__(s): return s
             def __exit__(s, *a): return False
 
         class O:
             def __init__(s, data): s.data = data
             def open(s, req, timeout=None): return R(s.data)
-        with mock.patch.object(C.urllib.request, "build_opener", return_value=O(b"x" * 11)):
-            with self.assertRaises(C.CheckinError):
-                REAL_GET("https://ntfy.sh/t/json", 10, 10)
-            self.assertEqual(REAL_GET("https://ntfy.sh/t/json", 10, 11), b"x" * 11)
+        data = b"aaaa\nbbbb\ncccc\n"
+        with mock.patch.object(C.urllib.request, "build_opener", return_value=O(data)):
+            r = REAL_GET("https://ntfy.sh/t/json", 10, 100)
+            self.assertEqual((bytes(r), r.truncated), (data, False))
+            r = REAL_GET("https://ntfy.sh/t/json", 10, 11)
+            self.assertEqual((bytes(r), r.truncated), (b"aaaa\nbbbb\n", True))
         with self.assertRaises(C.CheckinError):
             REAL_GET("http://ntfy.sh/t/json")
 
+    def test_truncated_flood_still_advances_since(self):
+        c = self.cfg()
+        body = C._Body((msg("a", "x", self.now - 2) + "\n" + msg("b", "y", self.now - 1) + "\n").encode())
+        body.truncated = True
+        self.body = body
+        self.assertIsNone(C.poll_once(c))
+        self.assertEqual(c["last_id"], "b")
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("truncated", f.read())
+
+    def test_old_wake_ignored_but_marked_seen(self):
+        c = self.cfg(every=10)
+        self.body = msg("o", "wake-abcdefgh", self.now - 26 * 60).encode()
+        self.assertIsNone(C.poll_once(c))
+        self.assertEqual(c["last_id"], "o")
+        self.body = msg("n", "wake-abcdefgh", self.now - 24 * 60).encode()
+        self.assertEqual(C.poll_once(c)["id"], "n")
+        c2 = self.cfg(every=10, wake_grace=0)
+        self.body = msg("p", "wake-abcdefgh", self.now - 11 * 60).encode()
+        self.assertIsNone(C.poll_once(c2))
+
+    def test_baseline_time_ignores_older_messages(self):
+        c = self.cfg(baseline_time=self.now - 5)
+        self.body = msg("o", "wake-abcdefgh", self.now - 6).encode()
+        self.assertIsNone(C.poll_once(c))
+
     def test_retry_until_network_up(self):
         c = self.cfg()
-        results = [C.CheckinError("down"), C.CheckinError("down"), msg("m", "wake-abcdefgh", 9).encode()]
+        results = [C.CheckinError("down"), C.CheckinError("down"), msg("m", "wake-abcdefgh", self.now).encode()]
 
         def get(url, timeout=10, cap=0):
             r = results.pop(0)
@@ -256,7 +284,7 @@ class PollTests(Base):
 class RunTests(Base):
     def test_nothing_exits_quickly_without_keep_awake(self):
         c = self.cfg()
-        self.body = msg("a", "hi", 1).encode()
+        self.body = msg("a", "hi", self.now).encode()
         self.assertEqual(C.run_check(c), "nothing")
         self.assertEqual(self.states, [])
         self.assertEqual(self.sleeps, [])
@@ -267,7 +295,7 @@ class RunTests(Base):
 
     def test_wake_holds_with_right_flags_then_releases(self):
         c = self.cfg(stay=1.0)
-        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.body = msg("w1", "wake-abcdefgh", self.now).encode()
         self.assertEqual(C.run_check(c), "woke")
         self.assertEqual(self.states, [C.ES_CONTINUOUS | C.ES_SYSTEM_REQUIRED, C.ES_CONTINUOUS])
         self.assertEqual(C.ES_CONTINUOUS | C.ES_SYSTEM_REQUIRED, 0x80000001)
@@ -278,7 +306,7 @@ class RunTests(Base):
             self.assertIn("wake word received", f.read())
 
     def test_state_released_when_interrupted(self):
-        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.body = msg("w1", "wake-abcdefgh", self.now).encode()
 
         def boom(s):
             raise KeyboardInterrupt
@@ -288,18 +316,18 @@ class RunTests(Base):
 
     def test_same_message_does_not_wake_twice(self):
         c = self.cfg(stay=0.5)
-        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.body = msg("w1", "wake-abcdefgh", self.now).encode()
         self.assertEqual(C.run_check(c), "woke")
         self.assertEqual(C.run_check(C.load_config()), "nothing")
         self.assertTrue(self.gets[-1][0].endswith("since=w1"))
 
     def test_stay_override_zero_does_not_hold(self):
-        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.body = msg("w1", "wake-abcdefgh", self.now).encode()
         self.assertEqual(C.run_check(self.cfg(), stay=0), "woke")
         self.assertEqual(self.states, [])
 
     def test_ack_failure_does_not_stop(self):
-        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.body = msg("w1", "wake-abcdefgh", self.now).encode()
 
         def bad(url, text, timeout=10):
             raise C.CheckinError("no")
@@ -326,7 +354,7 @@ class RunTests(Base):
 
     def test_test_command(self):
         c = self.cfg()
-        self.body = msg("t1", c["word"], 5).encode()
+        self.body = msg("t1", c["word"], self.now).encode()
         rc, out, _ = self.cli("test")
         self.assertEqual(rc, 0)
         self.assertEqual(self.posts[0][1], c["word"])
@@ -334,6 +362,122 @@ class RunTests(Base):
         self.body = b""
         rc, _, err = self.cli("test")
         self.assertEqual(rc, 1)
+
+
+class HoldTests(Base):
+    def sleeper(self, jump_at=None, jump=0, on_step=None):
+        steps = []
+
+        def sl(s):
+            steps.append(s)
+            self.mono += s
+            self.now += s
+            if jump_at is not None and len(steps) == jump_at:
+                self.now += jump
+            if on_step:
+                on_step(len(steps))
+        return sl
+
+    def test_sleep_detected_releases_and_exits(self):
+        self.cfg()
+        self.body = msg("w", "wake-abcdefgh", self.now).encode()
+        with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=3600)):
+            self.assertEqual(C.keep_awake(3.0), "slept")
+        self.assertEqual(self.states[-1], C.ES_CONTINUOUS)
+        self.assertFalse(os.path.exists(C.hold_path()))
+
+    def test_small_jump_is_not_sleep(self):
+        with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
+            self.assertEqual(C.keep_awake(0.5), "done")
+
+    def test_release_stops_holder_via_stop_file(self):
+        seen = {}
+
+        def on_step(n):
+            if n == 2:
+                seen["info"] = C.hold_info()
+                self.assertTrue(C.request_release())
+        with mock.patch.object(C, "_sleep", self.sleeper(on_step=on_step)):
+            self.assertEqual(C.keep_awake(3.0), "stopped")
+        self.assertEqual(seen["info"]["pid"], os.getpid())
+        self.assertFalse(os.path.exists(C.stop_path()))
+        self.assertFalse(os.path.exists(C.hold_path()))
+
+    def test_release_command_without_hold(self):
+        rc, out, _ = self.cli("release")
+        self.assertEqual(rc, 0)
+        self.assertIn("No hold", out)
+        self.assertFalse(os.path.exists(C.stop_path()))
+
+    def test_disable_releases_hold(self):
+        self.cfg()
+        self.run_result = (1, "", "")
+
+        def on_step(n):
+            if n == 1:
+                self.assertIn("Active hold released", self.cli("disable")[1])
+        with mock.patch.object(C, "_sleep", self.sleeper(on_step=on_step)):
+            self.assertEqual(C.keep_awake(3.0), "stopped")
+
+    def test_status_shows_hold(self):
+        self.cfg()
+        out = []
+        with mock.patch.object(C, "_sleep", self.sleeper(on_step=lambda n: out.append(self.cli("status")[1]) if n == 1 else None)):
+            C.keep_awake(0.5)
+        self.assertIn("hold:   active", out[0])
+
+    def test_stale_hold_ignored(self):
+        with open(C.hold_path(), "w") as f:
+            f.write('{"pid": 1, "start": 1, "end": 2}')
+        self.assertIsNone(C.hold_info())
+        self.assertFalse(C.request_release())
+
+
+class ConfigTests(Base):
+    def write(self, **kw):
+        c = {"topic": "vw-" + "A" * 32, "word": "wake-abcdefgh", "server": "https://ntfy.sh", "every": 10, "stay": 3.0}
+        c.update(kw)
+        with open(C.config_path(), "w") as f:
+            json.dump(c, f)
+
+    def test_bad_fields_rejected(self):
+        for kw in ({"every": 4}, {"every": 61}, {"every": "10"}, {"every": True}, {"stay": 0.1}, {"stay": 25},
+                   {"stay": "3"}, {"server": "http://x.org"}, {"server": 5}, {"topic": "vw-short"},
+                   {"word": "a b"}, {"last_id": 5}, {"last_check": "x"}, {"last_msg_time": None},
+                   {"baseline_time": True}, {"wake_grace": -1}):
+            self.write(**kw)
+            with self.assertRaises(C.CheckinError, msg=str(kw)):
+                C.load_config()
+
+    def test_good_file_loads(self):
+        self.write(last_id="abc", last_check=1.5, last_msg_time=3, stay=0.5, every=60)
+        self.assertEqual(C.load_config()["every"], 60)
+
+    def test_bad_file_logged_in_run_and_shown_in_status(self):
+        self.write(every=1)
+        rc, _, err = self.cli("run")
+        self.assertEqual(rc, 2)
+        self.assertIn("every", err)
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("config error", f.read())
+        rc, _, err = self.cli("status")
+        self.assertEqual(rc, 2)
+        self.assertIn("every", err)
+
+    def test_enable_records_baseline(self):
+        self.body = (msg("old", "wake-abcdefgh", self.now - 30) + "\n").encode()
+        self.assertEqual(self.cli("enable")[0], 0)
+        c = C.load_config()
+        self.assertEqual(c["last_id"], "old")
+        self.assertNotIn("baseline_time", c)
+        self.assertEqual(C.run_check(c, stay=0), "nothing")
+
+    def test_enable_unreachable_sets_baseline_time(self):
+        self.get_error = "down"
+        rc, out, _ = self.cli("enable")
+        self.assertEqual(rc, 0)
+        self.assertEqual(C.load_config()["baseline_time"], self.now)
+        self.assertIn("checkin release", out)
 
 
 class StatusDisableTests(Base):
@@ -412,7 +556,7 @@ def idx(n):
 
 
 class DoctorTests(Base):
-    def run_with(self, task_xml=StatusDisableTests.XML, rtc=1, a=POWERCFG_A, hib=0):
+    def run_with(self, task_xml=StatusDisableTests.XML, rtc=1, a=POWERCFG_A, hib=0, standby=1800, unattend=120):
         def run(argv):
             self.runs.append(argv)
             exe = os.path.basename(argv[0]).lower()
@@ -423,6 +567,10 @@ class DoctorTests(Base):
                 return 0, a, ""
             if argv[-1] == "RTCWAKE":
                 return 0, idx(rtc), ""
+            if argv[-1] == "STANDBYIDLE":
+                return 0, idx(standby), ""
+            if argv[-1] == "UNATTENDSLEEP":
+                return (0, idx(unattend), "") if unattend is not None else (1, "", "hidden")
             if argv[-1] == "HIBERNATEIDLE":
                 return 0, idx(hib), ""
             raise AssertionError(argv)
@@ -430,7 +578,7 @@ class DoctorTests(Base):
 
     def test_all_ok(self):
         by = self.run_with()
-        self.assertEqual([c["status"] for c in by.values()], ["ok"] * 4)
+        self.assertEqual([c["status"] for c in by.values()], ["ok"] * 6)
 
     def test_absent_without_config_and_not_forced(self):
         self.assertEqual(C.doctor_checks(lambda a: self.fail("must not run")), [])
@@ -466,6 +614,18 @@ class DoctorTests(Base):
         c = self.run_with(hib=1800)["checkin_hibernate"]
         self.assertEqual(c["status"], "warn")
         self.assertIn("30 min", c["what"])
+
+    def test_sleep_after_never_warns(self):
+        c = self.run_with(standby=0)["checkin_sleep_after"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("Never", c["what"])
+        self.assertIn("powercfg /change standby-timeout-ac 30", c["fix"])
+        self.assertIn("administrator", c["fix"])
+        self.assertEqual(self.run_with(standby=1800)["checkin_sleep_after"]["status"], "ok")
+
+    def test_unattended_zero_warns_and_unreadable_skipped(self):
+        self.assertEqual(self.run_with(unattend=0)["checkin_unattended"]["status"], "warn")
+        self.assertNotIn("checkin_unattended", self.run_with(unattend=None))
 
     def test_read_only(self):
         self.run_with()

@@ -26,9 +26,15 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   signed in, so lock the screen instead of signing out).
 - Trade-offs: the PC wakes **up to N minutes** after you press the button. Sleep draws about 2-5 W. A full **Shut
   down** cannot be woken without a device at home: use Sleep. Needs Sleep (S3 or modern standby) and wake timers
-  allowed on AC power (`doctor --checkin` checks this).
+  allowed on AC power (`doctor --checkin` checks this). It also needs a **sleep timeout** ("Sleep after", not
+  Never; 30 minutes is recommended: `powercfg /change standby-timeout-ac 30`), otherwise after a wake the PC stays
+  on until you put it to sleep.
+- A hold ends when the time is up, when you put the PC to sleep (the holding process notices the clock jump and
+  exits), or on `checkin release`. `checkin disable` also releases it. `enable` takes the current mailbox content as
+  the baseline, so old presses never trigger. A press older than `every` + 15 minutes (`wake_grace` in checkin.json)
+  is dropped: if the PC was signed out or restarting, press again.
 - Other commands: `checkin status` (topic masked, task, last check, last wake), `checkin test` (publishes the wake word
-  and checks once), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
+  and checks once), `checkin release` (ends a hold), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
 - Privacy and security: **the topic is the secret.** Whoever has it can only wake the PC: signing in still needs
   Tailscale and the Windows password. ntfy.sh sees the topic and that the PC polls it; use `--server` for your own ntfy
   server to avoid that. Never put anything else in the topic. Treat the phone button's link like a password; `--rotate`

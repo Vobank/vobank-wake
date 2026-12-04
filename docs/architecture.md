@@ -117,7 +117,14 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
   posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
-- `doctor` adds `checkin_*` checks (task + WakeToRun, `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
+- Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`). A wake older
+  than `every` + `wake_grace` (15) min is dropped but marked seen. The hold loop steps 5 s; each step checks the stop
+  file (`checkin release` / `disable` create it; no process killing) and the wall clock vs the monotonic clock (jump
+  > 90 s = the PC slept: release and exit). `checkin-hold.json` holds pid/start/end. The poll reads the answer
+  line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
+  `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
+- `doctor` adds `checkin_*` checks (task + WakeToRun, Sleep-after `STANDBYIDLE` AC != 0, `UNATTENDSLEEP` if readable,
+  `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1, `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
   `powercfg /a` has S3 or S0 low power idle, hibernate-after on AC) when check-in is configured or with `--checkin`.
 - Threat model: the topic is the secret and only wakes the PC; RDP still needs Tailscale and the Windows password.
   ntfy.sh sees the topic and the polling (self-host with `--server`). Seams for tests: `_run`, `_http_get`,
