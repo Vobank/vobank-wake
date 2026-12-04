@@ -390,9 +390,13 @@ def python_for_task() -> str:
     return w if os.path.basename(exe).lower() == "python.exe" and os.path.exists(w) else exe
 
 
+RUN_LIMIT_H = 24     # Task Scheduler's limit for one run (several holds can follow each other after sleeps)
+RUN_BUDGET_H = 22    # what run_check lets its holds use in one run, so the scheduler never kills a hold
+
+
 def _iso_hours(stay: float) -> str:
-    minutes = int(round((stay + 1) * 60))     # the hold plus an hour of slack
-    return "PT%dH%dM" % divmod(minutes, 60)
+    """The task's ExecutionTimeLimit: one run may hold, sleep and hold again, so it is a fixed day, not stay-based."""
+    return "PT%dH0M" % RUN_LIMIT_H
 
 
 def build_task_xml(python: str, workdir: str, every: int, stay: float, user: Optional[str],
@@ -675,8 +679,14 @@ def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
     process still ran (IgnoreNew), so it checks the mailbox once more right away: a press made during that sleep is
     answered now, not one interval later."""
     result = "nothing"
+    t0 = _now()
     for _ in range(48):   # each pass is a full hold or a sleep; bounded anyway
-        reason = _check_once(cfg, stay)
+        left_h = RUN_BUDGET_H - (_now() - t0) / 3600.0
+        if left_h < 0.05:
+            log("this run's time budget is used up; the next scheduled check continues")
+            return result
+        want = float(cfg.get("stay", DEFAULT_STAY)) if stay is None else stay
+        reason = _check_once(cfg, min(want, left_h) if want > 0 else want)
         if reason in ("error", "nothing"):
             return result if result == "woke" else reason
         result = "woke"

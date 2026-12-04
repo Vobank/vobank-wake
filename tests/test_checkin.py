@@ -94,7 +94,7 @@ class TaskXmlTests(Base):
         self.assertIn("<StopIfGoingOnBatteries>false<", x)
         self.assertIn("<StartWhenAvailable>false<", x)
         self.assertIn("<MultipleInstancesPolicy>IgnoreNew<", x)
-        self.assertIn("<ExecutionTimeLimit>PT4H0M<", x)          # stay 3 h + 1 h
+        self.assertIn("<ExecutionTimeLimit>PT24H0M<", x)         # a fixed day: holds may follow each other
         self.assertIn("<Command>C:\\Python\\pythonw.exe</Command>", x)
         self.assertIn("<Arguments>-E -s -m vobank_wake checkin run</Arguments>", x)
         self.assertIn("<WorkingDirectory>C:\\plug in</WorkingDirectory>", x)
@@ -134,7 +134,7 @@ class TaskXmlTests(Base):
             rc, out, err = self.cli("enable", "--every", "15", "--stay", "2")
         self.assertEqual(rc, 0, err)
         self.assertIn("<Interval>PT15M</Interval>", seen["xml"])
-        self.assertIn("<ExecutionTimeLimit>PT3H0M<", seen["xml"])
+        self.assertIn("<ExecutionTimeLimit>PT24H0M<", seen["xml"])
         self.assertTrue(os.path.isabs(re.search(r"<WorkingDirectory>(.*)</", seen["xml"]).group(1)))
         cfg = C.load_config()
         self.assertTrue(re.fullmatch(r"vw-[A-Za-z0-9_-]{20,}", cfg["topic"]))

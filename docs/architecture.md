@@ -116,7 +116,8 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   redirect to http, 256 KiB cap, retries for ~45 s while the network comes up). A message whose text equals the word
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
   posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. When a
-  hold ends (stay over, release, sleep) the baseline moves to that moment (server clock via the last measured offset):
+  hold ends (stay over, release, sleep) the baseline moves to that moment (on the server clock: the poll's HTTP `Date` plus the
+  monotonic time since, so a PC clock correction during the hold does not move it):
   presses made while the PC was already awake never wake it again later. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
 - Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`, `baseline_source: "pc"`; the first good poll moves it onto the server's clock by the
@@ -125,7 +126,9 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   (PC clock if absent). The hold loop steps 5 s; each step checks the stop
   file (`checkin release` / `disable` create it; no process killing) and sleep: Windows `GetTickCount64` minus
   `QueryUnbiasedInterruptTime` growing > 60 s = the PC slept (immune to clock corrections; elsewhere wall vs monotonic,
-  jump > 90 s): release and exit. Check-in targets S3 sleep: with Modern Standby (S0ix) the unbiased clock may keep
+  jump > 90 s): release, then check the mailbox once more at once (the trigger that woke the PC was
+  skipped while this run held: IgnoreNew), so a press made during that sleep is answered without another interval. One
+  task run may hold several times this way; the task limit is a fixed 24 h and the holds of one run share 22 h. Check-in targets S3 sleep: with Modern Standby (S0ix) the unbiased clock may keep
   counting, so the hold may miss a sleep (doctor warns; use `checkin release` first). `hold_info` also checks the
   holder pid is alive (`_pid_alive`) and has the recorded creation time (`ctime`, `_proc_start`; pid reuse); a dead one shows
   "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end. The poll reads the answer

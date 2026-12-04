@@ -31,7 +31,8 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   on until you put it to sleep. Check-in mode targets classic S3 sleep; on a PC with only Modern Standby (S0ix) the
   hold may not notice a sleep (`doctor --checkin` warns): run `checkin release` before putting it to sleep.
 - A hold ends when the time is up, when you put the PC to sleep (the holding process notices it through Windows' sleep-free clock, not a wall-clock
-  jump, so clock corrections do not matter, and exits), or on `checkin release`. `checkin disable` also releases it. `enable` takes the current mailbox content as
+  jump, so clock corrections do not matter; it then checks the mailbox once more right away, so a press made during that sleep
+  is answered at once), or on `checkin release`. `checkin disable` also releases it. `enable` takes the current mailbox content as
   the baseline, so old presses never trigger. A press older than 2 x `every` + 15 minutes (`wake_grace` in checkin.json; it survives one missed
   check) is dropped, with its age taken from the ntfy server's clock (HTTP `Date`), so a wrong PC clock does not matter: if the PC was signed out or restarting, press again. Presses made while the PC is
   already awake are ignored after the hold ends, so putting it to sleep is not undone at the next check.
