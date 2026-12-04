@@ -33,8 +33,8 @@ Then in Claude Code: `/wake:setup` — it walks you through every step and asks 
 | Command | What it does |
 |---|---|
 | `doctor` | Read-only check of the PC: wired network card and its MAC, wake settings, fast startup, Remote Desktop and NLA, firewall, Tailscale, the sign-in entry; a one-line fix for each problem; BIOS steps. `--json` for scripts. The firewall check needs an administrator prompt (otherwise it says so and prints the command); it flags every rule that lets port 3389 in from outside Tailscale. |
-| `setup --project <folder> [--editor vs\|code] [--dry-run] [--yes]` | Prepares the PC (administrator prompt): wake on the wired card, fast startup off, Remote Desktop with NLA, a firewall rule for Tailscale only (bound to the Tailscale adapter, so Tailscale must be installed first), the stock Remote Desktop rules (TCP and UDP) closed for public networks, the sign-in entry. A setting that cannot be read is left alone. Saves every old value first, in an administrator-only folder (`%ProgramData%\vobank-wake`); stops without changes if the firewall cannot be read; `--dry-run` shows the exact commands. A relative `--project` is taken from the folder you run it in. |
-| `undo [--dry-run]` | Puts back exactly what setup changed. |
+| `setup --project <folder> [--editor vs\|code] [--dry-run] [--yes]` | Prepares the PC (administrator prompt): wake on the wired card, fast startup off, Remote Desktop with NLA, a firewall rule for Tailscale only (bound to the Tailscale adapter, so Tailscale must be installed first), the stock Remote Desktop rules (TCP and UDP) closed for public networks, the sign-in entry. A setting that cannot be read is left alone. Saves every old value first, in the registry, where only administrators can write (`HKLM\SOFTWARE\Vobank\vobank-wake`, value `undo`); stops without changes if the firewall cannot be read; `--dry-run` shows the exact commands. A relative `--project` is taken from the folder you run it in. |
+| `undo [--dry-run]` | Puts back what setup recorded in `HKLM\SOFTWARE\Vobank\vobank-wake`. A recorded step that no longer matches this PC (for example a renamed adapter) is skipped with a warning, the rest is restored, and the exit code is 1. |
 | `wake --mac <MAC> [--broadcast <addr>]` | Sends a magic packet from any machine on the home network. |
 | `relay init --mac <MAC> --pc-host <Tailscale name>` | On the always-on device: writes the config with a fresh secret and prints the pairing link and QR. |
 | `relay serve` | Runs the relay (binds to the Tailscale address; `--lan` only if you really want the home network). |
@@ -55,7 +55,7 @@ Install Tailscale on that device first, sign in with the same account, then run 
 --pc-host <PC Tailscale name>` once and scan the QR / open the link on your phone. `relay serve` listens only on the
 device's Tailscale address (or loopback); without `--lan` any other `--bind` address is refused. If the `tailscale`
 command is missing (Android), the address is found by asking the system which source address it would use for
-Tailscale's `100.100.100.100`.
+Tailscale's `100.100.100.100`; that source address is accepted only if a TCP connect to `100.100.100.100:53` (Tailscale's own resolver, answering only inside your tailnet) succeeds within 1 s, so a mobile carrier's 100.64/10 address is never taken for Tailscale. Otherwise pass `--bind <your Tailscale IPv4>`. IPv6 addresses are refused (IPv4 only). Each connection must deliver its request within 10 s, and one client address may hold at most 4 connections.
 
 **Android phone (Termux).** Install the *Tailscale* app from Google Play and sign in (keep its VPN on), install
 *Termux* (and *Termux:Boot*) from F-Droid, then:
@@ -100,7 +100,7 @@ If a request fails with *the relay has just started*, the page waits a few secon
 - Nothing is opened to the internet: the relay listens on its Tailscale address; Remote Desktop only from Tailscale.
 - The relay can do two things: send a magic packet and say whether the PC is up. Requests are signed (the secret never
   travels), replays are refused, wakes are rate-limited (6 per 10 minutes) and logged.
-- Setup never touches passwords, accounts or BitLocker and never turns the firewall off; `undo` restores every value. Its record is checked against an allowlist before use and is writable by administrators only.
+- Setup never touches passwords, accounts or BitLocker and never turns the firewall off; `undo` restores every value. Its record lives in the registry under HKLM (administrators only), and every value is checked against an allowlist before use.
 - Your Windows password is typed into the Remote Desktop app only; this tool never sees or stores it.
 
 ## Tests

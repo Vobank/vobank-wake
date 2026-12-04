@@ -56,6 +56,10 @@ STATUS_CACHE = 3.0      # seconds
 STATUS_TIMEOUT = 1.5    # seconds for the TCP connect
 REQUEST_TIMEOUT = 5      # seconds a client may take to send its request (slowloris)
 MAX_CONNECTIONS = 16    # simultaneous connections; further ones are closed at once
+MAX_PER_IP = 4          # simultaneous connections from one client address
+CONNECTION_DEADLINE = 10.0   # seconds a connection may live in total (not per read): a slow client is cut off
+TAILSCALE_DNS = ("100.100.100.100", 53)   # answers only inside the tailnet
+PROBE_TIMEOUT = 1.0
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
@@ -379,35 +383,78 @@ def make_handler(relay: Relay):
 
 
 class BoundedServer(ThreadingHTTPServer):
-    """A threading server that serves at most `max_connections` connections at once; an extra connection is closed
-    immediately, so idle or slow clients cannot pile up threads."""
+    """A threading server that serves at most `max_connections` connections at once and `per_ip` per client
+    address; an extra connection is closed immediately. Each connection also has an overall `deadline` (seconds,
+    not per read): when it passes, the socket is shut down, so a slow client (slowloris) cannot hold a slot."""
 
     daemon_threads = True
 
-    def __init__(self, addr: Any, handler: Any, max_connections: int = MAX_CONNECTIONS) -> None:
+    def __init__(self, addr: Any, handler: Any, max_connections: int = MAX_CONNECTIONS,
+                 per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE) -> None:
         super().__init__(addr, handler)
         self._slots = threading.BoundedSemaphore(max_connections)
+        self._per_ip_max = per_ip
+        self._deadline = deadline
+        self._ip_lock = threading.Lock()
+        self._per_ip: Dict[str, int] = {}
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], OSError):
+            return   # a client that vanished or was cut off by the deadline is not worth a traceback
+        super().handle_error(request, client_address)
+
+    def _take_ip(self, ip: str) -> bool:
+        with self._ip_lock:
+            if self._per_ip.get(ip, 0) >= self._per_ip_max:
+                return False
+            self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+            return True
+
+    def _drop_ip(self, ip: str) -> None:
+        with self._ip_lock:
+            n = self._per_ip.get(ip, 0) - 1
+            if n > 0:
+                self._per_ip[ip] = n
+            else:
+                self._per_ip.pop(ip, None)
 
     def process_request(self, request: Any, client_address: Any) -> None:
+        ip = str(client_address[0])
+        if not self._take_ip(ip):
+            self.shutdown_request(request)
+            return
         if not self._slots.acquire(blocking=False):
+            self._drop_ip(ip)
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._slots.release()
+            self._drop_ip(ip)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
+        def expire() -> None:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(self._deadline, expire)
+        timer.daemon = True
+        timer.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            timer.cancel()
             self._slots.release()
+            self._drop_ip(str(client_address[0]))
 
 
-def make_server(relay: Relay, bind: str, port: int, max_connections: int = MAX_CONNECTIONS) -> ThreadingHTTPServer:
+def make_server(relay: Relay, bind: str, port: int, max_connections: int = MAX_CONNECTIONS,
+                per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE) -> ThreadingHTTPServer:
     """An HTTP server for `relay` on bind:port (port 0 picks a free one). Not started."""
-    return BoundedServer((bind, port), make_handler(relay), max_connections)
+    return BoundedServer((bind, port), make_handler(relay), max_connections, per_ip, deadline)
 
 
 # ------------------------------------------------------------------------------------------- binding rules
@@ -437,16 +484,25 @@ def _tailscale_from_cli() -> Optional[str]:
     return None
 
 
-def _tailscale_from_socket(sock_factory: Callable[..., Any] = socket.socket) -> Optional[str]:
+def _tailscale_from_socket(sock_factory: Callable[..., Any] = socket.socket,
+                           probe: Optional[Callable[..., Any]] = None) -> Optional[str]:
     """Without the CLI (Termux/Android): connect() a UDP socket to Tailscale's DNS address 100.100.100.100, which
-    sends no packet but makes the system pick the source address, and read that address back."""
+    sends no packet but makes the system pick the source address, and read that address back. A carrier-grade NAT
+    address is also inside 100.64.0.0/10, so the address counts only when a TCP connect to 100.100.100.100:53
+    succeeds within 1 s (Tailscale's own resolver answers only inside the tailnet); otherwise None."""
     try:
         with sock_factory(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("100.100.100.100", 53))
+            s.connect(TAILSCALE_DNS)
             ip = s.getsockname()[0]
     except OSError:
         return None
-    return ip if in_tailscale_range(ip) else None
+    if not in_tailscale_range(ip):
+        return None
+    try:
+        (probe or socket.create_connection)(TAILSCALE_DNS, timeout=PROBE_TIMEOUT).close()
+    except OSError:
+        return None
+    return ip
 
 
 def tailscale_ipv4() -> Optional[str]:
@@ -463,12 +519,15 @@ def resolve_bind(bind: Optional[str], lan: bool, tailscale: Callable[[], Optiona
     Tailscale the relay refuses to start.
     """
     if bind:
-        if lan:
-            return bind
         try:
             addr = ipaddress.ip_address(bind)
         except ValueError:
             addr = None
+        if addr is not None and addr.version == 6:
+            raise BindError(f"refusing to listen on {bind!r}: the relay serves IPv4 only; "
+                            "use 127.0.0.1 for loopback or your Tailscale IPv4 address")
+        if lan:
+            return bind
         if addr is None or not ((addr.version == 4 and addr in TAILSCALE_NET) or addr.is_loopback):
             raise BindError(f"refusing to listen on {bind!r}: without --lan only a Tailscale address "
                             "(100.64.0.0/10) or a loopback address is allowed; pass --lan if you really mean "
@@ -478,9 +537,9 @@ def resolve_bind(bind: Optional[str], lan: bool, tailscale: Callable[[], Optiona
         return "0.0.0.0"
     ip = tailscale()
     if not ip:
-        raise BindError("Tailscale address not found (`tailscale ip -4` failed and no Tailscale interface answered): "
-                        "install and sign in to Tailscale, or pass --bind ADDR (or --lan for your local network, "
-                        "which is less safe)")
+        raise BindError("Tailscale address not found (`tailscale ip -4` failed and nothing answered on "
+                        "100.100.100.100:53, so no address is guessed): install and sign in to Tailscale, or pass "
+                        "--bind <your Tailscale IPv4 address> (or --lan for your local network, which is less safe)")
     return ip
 
 

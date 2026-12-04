@@ -34,17 +34,25 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      with NLA (`...\WinStations\RDP-Tcp\UserAuthentication=1`); firewall: no rule lets 3389 in from anywhere but
      100.64.0.0/10 (and the stock "Remote Desktop" group rules are off for Public); Tailscale installed and up
      (`tailscale ip -4`); the logon entry for Visual Studio; BIOS items it cannot read are listed as manual steps.
-   - setup (needs an elevated prompt; refuses otherwise with the exact command to run): saves every value it changes to
-     `%ProgramData%\vobank-wake\undo.json` (Administrators/SYSTEM write only, ACL set with `icacls` before the file is
-     written; every value read back is checked against an allowlist) BEFORE changing it, then enables wake on the wired NIC, turns fast startup
+   - setup (needs an elevated prompt; refuses otherwise with the exact command to run): saves every value it changes as one REG_SZ JSON value
+     `HKLM\SOFTWARE\Vobank\vobank-wake` `undo` (administrators only can create or write there, so a non-admin cannot
+     plant or redirect it, unlike a folder under `C:\ProgramData`; first recorded value wins; every value read back is
+     checked against an allowlist) BEFORE changing it, then enables wake on the wired NIC, turns fast startup
      off, turns RDP on with NLA, adds the firewall rule "vobank-wake RDP via Tailscale" (TCP 3389, remote
      100.64.0.0/10, `-InterfaceAlias Tailscale`, profiles any; the RDP and firewall steps are refused while no
      `Tailscale` adapter exists) and disables the Public profile of the stock RDP rules (TCP and UDP), writes the logon entry
      (HKCU Run "vobank-wake-open" → `devenv.exe "<solution or folder>"`, found via vswhere; or VS Code `code <folder>`).
      `--dry-run` prints every command without running it. Each step is idempotent.
    - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
-     firewall cannot be read. undo restores exactly what undo.json recorded (unknown/unsupported values are skipped
-     with a warning) and removes our rule and Run entry.
+     firewall cannot be read. undo restores what the record holds, validated step by step (an unknown or unsupported
+     value, or a stale step such as a renamed adapter, is skipped with a warning, the rest is restored, exit code 1),
+     removes our rule and Run entry, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads HKLM only.
+   - The elevated command printed for non-admin runs changes folder itself (an elevated cmd starts in System32):
+     `cd /d "<root>" && "<python>" "-E" ... ` with every argument double-quoted; a path with `"` or `%` is refused.
+   - The firewall audit counts only rules that can reach Remote Desktop: inbound, enabled, Allow, not owner-scoped
+     (Owner SID) and not package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 (or Any
+     when Program and Service are Any). A rule on the Tailscale adapter is fine; a rule whose filters are missing is
+     "unknown" (warn). Only a rule that certainly reaches 3389 from outside Tailscale is a FAIL.
    - All system commands go through one runner (`_run(argv)`), so tests replace it with a fake and assert the argv.
 3. `vobank_wake/relay.py` — the always-on helper (Linux, Termux, macOS, Windows; stdlib only):
    - `relay init --mac <PC MAC> [--pc-host <tailscale name or IP>] [--broadcast <addr>]` writes the config
@@ -52,7 +60,9 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      autopilot-remote does) for the phone.
    - `relay serve [--bind <addr>] [--port 8765]`: binds to the Tailscale address by default (without `--lan` only 100.64.0.0/10 or
      loopback is accepted; 0.0.0.0, LAN addresses and names are refused). The address comes from `tailscale ip -4`, else
-     from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
+     from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI), accepted only when a TCP connect to
+     100.100.100.100:53 succeeds within 1 s (a carrier CGNAT address is also in 100.64/10). IPv6 `--bind` is refused.
+     At most 16 connections, 4 per client address, each with a 10 s overall deadline (slowloris). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
      `ms-rd:`/`rdp://full%20address=s:<pc>` link), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
      PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
      `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
@@ -82,5 +92,5 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
 ## Tests
 unittest, stdlib: magic packet bytes; MAC parsing; signing vectors shared with autopilot-remote; relay endpoints over a
 real local socket (wake sends to a fake UDP listener; status against a fake TCP listener); rate limit; replay; bind
-refusal; pcsetup with a fake runner (argv for every step, undo.json written first, idempotence, dry-run, non-admin
+refusal; pcsetup with a fake runner and fake registry (argv for every step, undo record written first, idempotence, dry-run, non-admin
 refusal); doctor parsing of real command outputs (fixtures).

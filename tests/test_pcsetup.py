@@ -49,16 +49,13 @@ class FakeSystem:
         self.rules = json.loads(fixture("firewall.json")) if rules is None else rules
         self.tailscale = tailscale
         self.ts_adapter = ts_adapter
-        self.icacls_rc = 0
-        self.icacls = []
         self.calls = []
         self.changes = []  # argv of every changing command
 
     def __call__(self, argv):
         self.calls.append(argv)
         if argv[0] == "icacls":
-            self.icacls.append(argv)
-            return self.icacls_rc, "", "denied" if self.icacls_rc else ""
+            raise AssertionError("the undo record lives in the registry: no ACL commands: %r" % (argv,))
         if argv[0] == "powercfg":
             if argv[1] == "/devicequery":
                 return 0, "\n".join(self.armed) + "\n", ""
@@ -125,9 +122,7 @@ class Base(unittest.TestCase):
         for p in (mock.patch.object(P, "_run", lambda a: self.sys(a)),
                   mock.patch.object(P, "REG", self.reg),
                   mock.patch.object(P, "_is_admin", lambda: self.admin),
-                  mock.patch.object(P, "_is_windows", lambda: True),
-                  mock.patch.dict(os.environ, {"LOCALAPPDATA": self.tmp.name,
-                                               "ProgramData": os.path.join(self.tmp.name, "pd")})):
+                  mock.patch.object(P, "_is_windows", lambda: True)):
             p.start()
             self.addCleanup(p.stop)
         self.proj = os.path.join(self.tmp.name, "proj")
@@ -140,15 +135,28 @@ class Base(unittest.TestCase):
             rc = P.main(list(argv))
         return rc, out.getvalue()
 
+    UNDO_REG = ("HKLM", P.UNDO_KEY, P.UNDO_VALUE)
+
     def read_undo_text(self):
-        with open(self.undo_file(), encoding="utf-8") as f:
-            return f.read()
+        return self.reg.data[self.UNDO_REG]
 
     def read_undo(self):
         return json.loads(self.read_undo_text())
 
-    def undo_file(self):
-        return os.path.join(self.tmp.name, "pd", "vobank-wake", "undo.json")
+    def undo_exists(self):
+        return self.UNDO_REG in self.reg.data
+
+    def write_undo(self, doc):
+        """Plant a record straight into the fake registry (not counted as a write by the code under test)."""
+        self.reg.data[self.UNDO_REG] = json.dumps(doc)
+
+    def system_data(self):
+        """Registry content without the undo record values."""
+        return {k: v for k, v in self.reg.data.items() if k[1] != P.UNDO_KEY}
+
+    def sys_writes(self):
+        """Registry writes other than to the undo record."""
+        return [w for w in self.reg.writes if w[2] != P.UNDO_KEY]
 
 
 class SetupTests(Base):
@@ -189,15 +197,18 @@ class SetupTests(Base):
     def test_undo_json_written_before_first_change(self):
         seen = []
         orig = self.sys.__call__
+        order = []
 
         def spy(argv):
             if argv[-1].startswith(("Set-", "New-", "Remove-")) or argv[1].startswith("/deviceenable"):
-                seen.append(os.path.exists(self.undo_file()))
+                seen.append(self.undo_exists())
             return orig(argv)
         orig_set = self.reg.set
 
         def spy_set(*a):
-            seen.append(os.path.exists(self.undo_file()))
+            order.append(a[1:])
+            if a[1] != P.UNDO_KEY:
+                seen.append(self.undo_exists())
             orig_set(*a)
         self.reg.set = spy_set
         with mock.patch.object(P, "_run", spy):
@@ -208,7 +219,8 @@ class SetupTests(Base):
         self.assertEqual(doc["steps"]["wake_magic"], {"adapter": "Ethernet 2", "value": "Disabled"})
         self.assertEqual(doc["steps"]["rdp"], {"fDenyTSConnections": 1, "UserAuthentication": 0})
         self.assertEqual(doc["steps"]["fw_stock"]["rules"][0]["profile"], "Any")
-        self.assertFalse(os.path.exists(self.undo_file() + ".tmp"))
+        self.assertEqual(order[0][:2], (P.UNDO_KEY, P.UNDO_VALUE))   # first write of all: the record
+        self.assertIsInstance(order[0][2], str)
 
     def test_idempotent(self):
         self.call("setup", "--yes", "--project", self.proj)
@@ -238,23 +250,23 @@ class SetupTests(Base):
         self.assertIn("HiberbootEnabled", out)
         self.assertEqual(self.sys.changes, [])
         self.assertEqual(self.reg.writes, [])
-        self.assertFalse(os.path.exists(self.undo_file()))
+        self.assertFalse(self.undo_exists())
 
     def test_non_admin_refused(self):
         self.admin = False
         rc, out = self.call("setup", "--yes")
         self.assertEqual(rc, 2)
         self.assertIn("Start-Process -Verb RunAs", out)
-        self.assertIn("vobank_wake setup --yes", out)
+        self.assertIn('"vobank_wake" "setup" "--yes"', out)
         self.assertEqual(self.sys.changes, [])
-        self.assertFalse(os.path.exists(self.undo_file()))
+        self.assertFalse(self.undo_exists())
 
     def test_confirmation_declined(self):
         with mock.patch("builtins.input", return_value="n"):
             rc, out = self.call("setup")
         self.assertEqual(rc, 1)
         self.assertEqual(self.sys.changes, [])
-        self.assertFalse(os.path.exists(self.undo_file()))
+        self.assertFalse(self.undo_exists())
 
     def test_confirmation_accepted_shows_changes_first(self):
         with mock.patch("builtins.input", return_value="y"):
@@ -290,13 +302,14 @@ class UndoTests(Base):
         self.assertNotEqual(self.reg.data, orig_reg)
         rc, out = self.call("undo")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.reg.data, orig_reg)
+        self.assertEqual(self.system_data(), orig_reg)
         self.assertEqual(self.sys.wol, "Disabled")
         self.assertNotIn(DESC, self.sys.armed)
         self.assertEqual(self.sys.rules, orig_rules)
-        self.assertFalse(os.path.exists(self.undo_file()))
-        done = [f for f in os.listdir(os.path.dirname(self.undo_file())) if f.startswith("undo.json.done-")]
+        self.assertFalse(self.undo_exists())
+        done = [k for k in self.reg.data if k[2].startswith("undo-done-")]
         self.assertEqual(len(done), 1)
+        self.assertEqual(done[0][:2], ("HKLM", P.UNDO_KEY))
 
     def test_undo_deletes_values_that_did_not_exist(self):
         del self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")]
@@ -311,16 +324,60 @@ class UndoTests(Base):
         self.admin = False
         rc, out = self.call("undo")
         self.assertEqual(rc, 2)
-        self.assertIn("vobank_wake undo", out)
+        self.assertIn('"vobank_wake" "undo"', out)
         rc, out = self.call("undo", "--dry-run")
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.sys.changes), n)
-        self.assertTrue(os.path.exists(self.undo_file()))
+        self.assertTrue(self.undo_exists())
 
     def test_nothing_to_undo(self):
         rc, out = self.call("undo")
         self.assertEqual(rc, 0)
         self.assertIn("nothing to undo", out)
+        self.assertIn("HKLM", out)
+        self.assertEqual(self.reg.writes, [])
+
+    def test_undo_dry_run_with_no_record_reads_hklm_only(self):
+        self.admin = False
+        rc, out = self.call("undo", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("nothing to undo", out)
+        self.assertEqual(self.reg.writes, [])
+        self.assertEqual(self.sys.changes, [])
+
+    def test_undo_with_one_stale_step_restores_the_rest_and_exits_1(self):
+        self.call("setup", "--yes", "--project", self.proj)
+        rec = self.read_undo()
+        rec["steps"]["wake_magic"]["adapter"] = "Renamed Adapter 7"   # the card was renamed since setup
+        self.write_undo(rec)
+        before = len(self.sys.changes)
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("skipped step wake_magic", out)
+        self.assertIn("Renamed Adapter 7", out)
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)   # the rest was restored
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)
+        self.assertEqual(self.sys.wol, "Enabled")   # the stale step was left alone
+        self.assertFalse([c for c in self.sys.changes[before:] if "Set-NetAdapterPowerManagement" in c[-1]])
+        self.assertFalse(self.undo_exists())
+        self.assertEqual(len([k for k in self.reg.data if k[2].startswith("undo-done-")]), 1)
+
+    def test_stale_run_entry_step_does_not_delete_the_logon_entry(self):
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = "keep me"
+        self.write_undo({"version": 1, "steps": {"run_entry": {"value": "powershell -c calc"},
+                                                 "fast_startup": {"HiberbootEnabled": 1}}})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], "keep me")
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)
+
+    def test_undo_is_refused_when_every_step_is_invalid(self):
+        self.write_undo({"version": 1, "steps": {"run_entry": {"value": "calc"}, "mystery": {}}})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to undo", out)
+        self.assertEqual(self.sys.changes, [])
+        self.assertEqual(self.reg.writes, [])
 
 
 class DoctorTests(Base):
@@ -425,6 +482,83 @@ class FirewallTests(Base):
         # a port-Any rule tied to one program is not a general way in
         self.assertFalse(P.reaches_rdp(self.rule(LocalPort="Any", Program=r"C:\app.exe")))
 
+    def test_only_rules_that_can_reach_remote_desktop_count(self):
+        R = self.rule
+        user = "S-1-5-21-1-2-3-1001"
+        # owner-scoped (Store, Start, Windows Security ...) and package rules never reach RDP
+        self.assertEqual(P.reach(R(Owner=user, Program="Any", LocalPort="Any")), P.NO)
+        self.assertEqual(P.reach(R(Owner=user)), P.NO)
+        self.assertEqual(P.reach(R(Package="S-1-15-2-1-2-3")), P.NO)
+        # program / service must be Any, System or svchost-TermService
+        self.assertEqual(P.reach(R(Program=r"C:\Program Files\App\app.exe")), P.NO)
+        self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="TermService")), P.YES)
+        self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="termservice")), P.YES)
+        self.assertEqual(P.reach(R(Program="%SystemRoot%\\system32\\svchost.exe", Service="Ssdpsrv")), P.NO)
+        self.assertEqual(P.reach(R(Program="System")), P.YES)
+        self.assertEqual(P.reach(R(Program="Any", Service="TermService")), P.YES)
+        self.assertEqual(P.reach(R(Program="Any", Service="dhcp")), P.NO)
+        # a port Any rule counts only when Program and Service are both Any
+        self.assertEqual(P.reach(R(LocalPort="Any")), P.YES)
+        self.assertEqual(P.reach(R(LocalPort="Any", Program="System")), P.NO)
+        self.assertEqual(P.reach(R(LocalPort="Any", Service="TermService")), P.NO)
+        # explicit port forms
+        for spec in ("3389", "3000-4000", "80,3389,443", "3389,5000"):
+            self.assertEqual(P.reach(R(LocalPort=spec)), P.YES, spec)
+        for spec in ("3388", "3390-4000", "RPC", "IPHTTPSIn"):
+            self.assertEqual(P.reach(R(LocalPort=spec)), P.NO, spec)
+
+    def test_rule_with_missing_port_filter_is_unknown_not_a_fail(self):
+        r = self.rule(HasPort=False, LocalPort="", Protocol="")
+        self.assertEqual(P.reach(r), P.UNKNOWN)
+        self.assertEqual(P.reach(dict(r, Owner="S-1-5-18")), P.NO)   # excluded by data that is there
+        self.assertEqual(P.reach(dict(r, Program=r"C:\x.exe")), P.NO)
+        self.sys.rules = [dict(r, Name="Mystery", Display="Mystery rule", Profile="Public")]
+        self.call("setup", "--yes")
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "warn")
+        self.assertIn("Mystery rule", fw["what"])
+        self.assertIn("could not be checked", fw["what"])
+
+    def test_rule_bound_to_tailscale_adapter_is_fine(self):
+        self.call("setup", "--yes")
+        self.sys.rules.append(self.rule(Name="Foreign", Display="Bound", Profile="Public", Interface="Tailscale"))
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "warn")   # only the stock rules' home-LAN note, no FAIL
+        self.assertNotIn("Bound", fw["what"])
+
+    def test_certain_public_rule_still_fails(self):
+        self.call("setup", "--yes")
+        self.sys.rules.append(self.rule(Name="Foreign", Display="Svc 3389", Profile="Public",
+                                        Program="%SystemRoot%\\system32\\svchost.exe", Service="TermService"))
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "FAIL")
+        self.assertIn("Svc 3389", fw["what"])
+
+    def test_real_get_netfirewallrule_output_of_a_windows_11_pc_has_no_fail(self):
+        """tests/fixtures/firewall_real.json is the read-only output of the doctor's query (non-administrator, so the
+        port/address/interface filters were denied and are missing: every rule left is at most 'unknown')."""
+        real = json.loads(fixture("firewall_real.json"))
+        self.assertGreater(len(real), 100)
+        self.assertTrue([r for r in real if r["Owner"]])   # Store, Start, Windows Security ... are owner-scoped
+        self.sys.rules = real
+        rules, why = P.read_firewall()
+        self.assertIsNone(why)
+        self.assertEqual([r for r in rules if r["Reach"] == P.YES], [])
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertNotEqual(fw["status"], "FAIL", fw["what"])
+        self.assertLess(len(rules), len(real) // 4)   # owner-scoped and program-bound rules are not even listed
+        for name in ("Windows Media Player", "Start", "Microsoft Store"):
+            self.assertNotIn(name, fw["what"])
+
+    def test_real_fixture_with_the_stock_rdp_rules_added(self):
+        """The stock Windows 11 firewall plus the real RDP rules open on Public: exactly those are the FAIL."""
+        real = json.loads(fixture("firewall_real.json"))
+        self.sys.rules = real + json.loads(fixture("firewall.json"))
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "FAIL")
+        self.assertIn("Remote Desktop - User Mode (TCP-In)", fw["what"])
+        self.assertNotIn("Microsoft Store", fw["what"])
+
     def test_remote_inside_tailscale(self):
         self.assertTrue(P.is_tailscale_only("100.64.0.0/10"))
         self.assertTrue(P.is_tailscale_only("100.101.102.103,100.64.0.0/255.192.0.0"))
@@ -499,16 +633,38 @@ class FirewallTests(Base):
         self.assertIn("Access is denied", out)
         self.assertEqual(self.sys.changes, [])
         self.assertEqual(self.reg.writes, [])
-        self.assertFalse(os.path.exists(self.undo_file()))
+        self.assertFalse(self.undo_exists())
+
+    def test_doctor_does_not_claim_admin_is_needed_when_the_read_worked(self):
+        self.admin = False
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertNotIn("administrator", fw["what"] + (fw["fix"] or ""))
+        self.assertEqual(fw["status"], "FAIL")   # a real answer, not a "not checked"
+
+    def test_doctor_other_read_failure_does_not_say_admin(self):
+        def failing(argv):
+            if "Get-NetFirewallPortFilter" in argv[-1]:
+                return 1, "", "The CIM service is not running."
+            return self.sys(argv)
+        with mock.patch.object(P, "_run", failing):
+            fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "warn")
+        self.assertNotIn("administrator", fw["what"])
+        self.assertIn("CIM service", fw["what"])
 
     def test_doctor_without_admin_says_not_checked_with_command(self):
         self.admin = False
-        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+
+        def denied(argv):
+            if "Get-NetFirewallPortFilter" in argv[-1]:
+                return 1, "", "Get-NetFirewallPortFilter : Access is denied."
+            return self.sys(argv)
+        with mock.patch.object(P, "_run", denied):
+            fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
         self.assertEqual(fw["status"], "warn")
         self.assertIn("not checked (needs an administrator prompt)", fw["what"])
         self.assertIn("Start-Process -Verb RunAs", fw["fix"])
-        self.assertIn("vobank_wake doctor", fw["fix"])
-        self.assertFalse([c for c in self.sys.calls if "Get-NetFirewallPortFilter" in c[-1]])
+        self.assertIn('"vobank_wake" "doctor"', fw["fix"])
 
 
 class InjectionAndUndoTrust(Base):
@@ -530,11 +686,6 @@ class InjectionAndUndoTrust(Base):
         self.assertEqual(scripts, ["Set-NetAdapterPowerManagement -Name 'Eth\u2019\u2019; Write-Output INJECTED; "
                                    "\u2018\u2018' -WakeOnMagicPacket Enabled"])
 
-    def write_undo(self, doc):
-        os.makedirs(os.path.dirname(self.undo_file()), exist_ok=True)
-        with open(self.undo_file(), "w", encoding="utf-8") as f:
-            json.dump(doc, f)
-
     def good(self, **steps):
         return {"version": 1, "steps": steps}
 
@@ -547,7 +698,7 @@ class InjectionAndUndoTrust(Base):
             self.assertIn(text, out)
         self.assertEqual(self.sys.changes, [])
         self.assertEqual(self.reg.writes, [])
-        self.assertTrue(os.path.exists(self.undo_file()))
+        self.assertTrue(self.undo_exists())
 
     def test_refuses_tampered_values(self):
         self.refuses(self.good(wake_magic={"adapter": "Ethernet 2", "value": "Enabled; calc"}), "unexpected value")
@@ -574,47 +725,51 @@ class InjectionAndUndoTrust(Base):
                                                  "enabled": True}]})
             self.assertEqual(P.validate_undo(doc, None), [], prof)
 
-    def test_undo_json_goes_to_programdata_with_admin_only_acl_first(self):
-        order = []
-        orig = P._atomic_write
+    def test_record_is_a_reg_sz_json_value_under_hklm_written_before_any_change(self):
+        self.call("setup", "--yes")
+        first = self.reg.writes[0]
+        self.assertEqual(first[:4], ("set", "HKLM", P.UNDO_KEY, P.UNDO_VALUE))
+        self.assertEqual(P.UNDO_KEY, r"SOFTWARE\Vobank\vobank-wake")
+        self.assertIsInstance(first[4], str)
+        self.assertEqual(json.loads(first[4])["version"], 1)
 
-        def spy_write(path, data):
-            order.append(("write", len(self.sys.icacls)))
-            orig(path, data)
-        with mock.patch.object(P, "_atomic_write", spy_write):
+    def test_setup_does_not_touch_programdata_or_icacls(self):
+        pd = os.path.join(self.tmp.name, "ProgramData")
+        with mock.patch.dict(os.environ, {"ProgramData": pd, "LOCALAPPDATA": self.tmp.name}):
             self.call("setup", "--yes")
-        self.assertEqual(order, [("write", 4)])   # all four icacls calls happened before the write
-        self.assertTrue(os.path.exists(self.undo_file()))
-        flat = [" ".join(a) for a in self.sys.icacls]
-        self.assertTrue(all(a.startswith("icacls " + os.path.join(self.tmp.name, "pd", "vobank-wake")) for a in flat))
-        self.assertIn("/setowner *S-1-5-32-544", flat[0])
-        self.assertIn("/reset", flat[1])
-        self.assertIn("/inheritance:r", flat[2])
-        self.assertIn("*S-1-5-32-544:(OI)(CI)F", flat[3])
-        self.assertIn("*S-1-5-18:(OI)(CI)F", flat[3])
-        self.assertNotIn("Users:(OI)(CI)F", flat[3])
-        self.assertFalse(any("(W)" in f or ":(OI)(CI)M" in f for f in flat))
+            self.call("undo")
+        self.assertFalse(os.path.exists(pd))   # FakeSystem raises AssertionError on any icacls call
 
-    def test_setup_stops_when_acl_cannot_be_set(self):
-        self.sys.icacls_rc = 5
-        rc, out = self.call("setup", "--yes")
-        self.assertEqual(rc, 1)
-        self.assertIn("nothing was changed", out)
-        self.assertEqual(self.sys.changes, [])
-        self.assertEqual(self.reg.writes, [])
-        self.assertFalse(os.path.exists(self.undo_file()))
+    def test_planted_programdata_file_or_junction_is_ignored(self):
+        pd = os.path.join(self.tmp.name, "ProgramData", "vobank-wake")
+        os.makedirs(pd)
+        planted = os.path.join(pd, "undo.json")
+        with open(planted, "w", encoding="utf-8") as f:
+            json.dump(self.good(fast_startup={"HiberbootEnabled": 0}, run_entry={"value": '"x.exe" "y"'}), f)
+        with mock.patch.dict(os.environ, {"ProgramData": os.path.join(self.tmp.name, "ProgramData")}):
+            self.call("setup", "--yes")
+            self.assertEqual(self.read_undo()["steps"]["fast_startup"]["HiberbootEnabled"], 1)   # real value
+            self.assertNotIn("run_entry", self.read_undo()["steps"])
+            self.call("undo")
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)
+        with open(planted, encoding="utf-8") as f:
+            self.assertIn('x.exe', f.read())   # never read, never touched
 
-    def test_real_undo_ignores_the_per_user_copy_but_dry_run_reads_it(self):
-        legacy = os.path.join(self.tmp.name, "vobank-wake", "undo.json")
-        os.makedirs(os.path.dirname(legacy))
-        with open(legacy, "w", encoding="utf-8") as f:
-            json.dump(self.good(fast_startup={"HiberbootEnabled": 1}), f)
-        rc, out = self.call("undo")
-        self.assertIn("nothing to undo", out)
-        self.assertEqual(self.reg.writes, [])
+    def test_first_recorded_value_wins_from_an_existing_hklm_record(self):
+        self.write_undo(self.good(fast_startup={"HiberbootEnabled": 0}))
+        self.call("setup", "--yes")
+        steps = self.read_undo()["steps"]
+        self.assertEqual(steps["fast_startup"], {"HiberbootEnabled": 0})   # kept: the registry record is trusted
+        self.assertIn("rdp", steps)   # and merged with the new steps
+
+    def test_dry_run_undo_reads_hklm_read_only(self):
+        self.write_undo(self.good(fast_startup={"HiberbootEnabled": 1}))
+        self.admin = False
         rc, out = self.call("undo", "--dry-run")
-        self.assertIn("per-user copy", out)
+        self.assertEqual(rc, 0, out)
         self.assertIn("restore fast startup", out)
+        self.assertEqual(self.reg.writes, [])
+        self.assertTrue(self.undo_exists())
 
     def test_planted_invalid_previous_record_is_not_merged(self):
         self.write_undo(self.good(run_entry={"value": "powershell -c calc"}))
@@ -635,7 +790,7 @@ class UnknownValues(Base):
         self.assertIn("HiberbootEnabled could not be read", out)
         self.assertIn("left unchanged", out)
         self.assertFalse([w for w in self.reg.writes if w[3] in ("HiberbootEnabled", "fDenyTSConnections")])
-        self.assertEqual([w[3] for w in self.reg.writes], ["UserAuthentication"])
+        self.assertEqual([w[3] for w in self.sys_writes()], ["UserAuthentication"])
         steps = self.read_undo()["steps"]
         self.assertEqual(steps["fast_startup"], {"HiberbootEnabled": P.UNKNOWN})
         self.assertEqual(steps["rdp"], {"fDenyTSConnections": P.UNKNOWN, "UserAuthentication": 0})
@@ -668,41 +823,70 @@ class UnknownValues(Base):
             "fast_startup": {"HiberbootEnabled": P.UNKNOWN},
             "rdp": {"fDenyTSConnections": P.UNKNOWN, "UserAuthentication": 0},
             "run_entry": {"value": P.UNKNOWN}}}
-        os.makedirs(os.path.dirname(self.undo_file()))
-        with open(self.undo_file(), "w", encoding="utf-8") as f:
-            json.dump(doc, f)
+        self.write_undo(doc)
         self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = "keep"
         rc, out = self.call("undo")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("warn: skipped"), 5)
         self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], "keep")
-        self.assertEqual([w[3] for w in self.reg.writes], ["UserAuthentication"])
+        self.assertEqual([w[3] for w in self.sys_writes() if w[0] == "set"], ["UserAuthentication"])
         self.assertFalse([c for c in self.sys.changes if "Set-NetAdapterPowerManagement" in c[-1]])
         self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
 
 
 class ElevatedAndProject(Base):
-    def test_elevated_command_quotes_and_changes_folder(self):
-        root = r"C:\Users\O'Brien\my plugins\wake"
-        exe = r"C:\Program Files\Python 3\python.exe"
-        with mock.patch.object(P, "_package_root", lambda: root), mock.patch.object(P.sys, "executable", exe):
-            ps, manual = P._elevated_command(["setup", "--project", r"C:\My 'Proj' \x", "--yes"])
-        self.assertTrue(ps.startswith("Start-Process -Verb RunAs -FilePath cmd.exe "))
-        self.assertIn("-WorkingDirectory 'C:\\Users\\O''Brien\\my plugins\\wake'", ps)
-        arg = ps.split("-ArgumentList ", 1)[1]
-        self.assertTrue(arg.startswith("'/k \"") and arg.endswith("\"'"))
-        self.assertIn("C:\\My ''Proj'' \\x", arg)
-        self.assertIn('"C:\\Program Files\\Python 3\\python.exe" -E -s -m vobank_wake setup --project', arg)
-        self.assertIn('cd /d "%s"' % root, manual)
-        self.assertIn("Run as administrator", manual)
-        self.assertIn("\"C:\\My 'Proj' \\x\"", manual)
+    ROOT = r"C:\Users\O'Brien\my plugins & (x)\wake"
+    EXE = r"C:\Program Files\Python 3\python.exe"
+    PROJ = r"C:\My 'Proj' & ^ <a> | b\x"
+
+    def elevated(self, args, root=None, exe=None):
+        with mock.patch.object(P, "_package_root", lambda: root or self.ROOT), \
+                mock.patch.object(P.sys, "executable", exe or self.EXE):
+            return P._elevated_command(args)
+
+    def test_elevated_command_changes_folder_itself_and_quotes_every_argument(self):
+        ps, cmdline = self.elevated(["setup", "--project", self.PROJ, "--yes"])
+        want = ('cd /d "C:\\Users\\O\'Brien\\my plugins & (x)\\wake" && "C:\\Program Files\\Python 3\\python.exe" '
+                '"-E" "-s" "-m" "vobank_wake" "setup" "--project" "C:\\My \'Proj\' & ^ <a> | b\\x" "--yes"')
+        self.assertEqual(cmdline, want)
+        self.assertNotIn("-WorkingDirectory", ps)   # an elevated cmd would ignore it
+        self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/k', '%s'"
+                         % want.replace("'", "''"))
+        self.assertIn("O''Brien", ps)
+        self.assertIn("''Proj''", ps)
+
+    def test_elevated_command_doubles_every_single_quote_character(self):
+        ps, _ = self.elevated(["setup", "--project", "C:\\a\u2018b\u2019c\u201ad\u201be"])
+        for ch in "\u2018\u2019\u201a\u201b":
+            self.assertIn(ch + ch, ps)
+
+    def test_elevated_command_trailing_backslash_and_unsafe_paths(self):
+        _, cmdline = self.elevated(["setup", "--project", "C:\\"])
+        self.assertTrue(cmdline.endswith('"--project" "C:\\\\"'))   # CommandLineToArgvW: backslashes doubled
+        with self.assertRaises(P.SetupError):
+            self.elevated(["setup", "--project", 'C:\\a"b'])
+        with self.assertRaises(P.SetupError):
+            self.elevated(["setup"], exe='C:\\py"thon.exe')
+        with self.assertRaises(P.SetupError):
+            self.elevated(["setup"], root='C:\\a"b')
+        with self.assertRaises(P.SetupError):
+            self.elevated(["setup", "--project", "C:\\%PATH%\\x"])
+
+    def test_non_admin_setup_with_a_quote_in_the_path_prints_no_command(self):
+        self.admin = False
+        with mock.patch.object(P, "resolve_project", lambda p: 'C:\\a"b'):
+            rc, out = self.call("setup", "--project", "x")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("Start-Process", out)
+        self.assertIn("double quote", out)
 
     def test_non_admin_setup_prints_absolute_project_in_command(self):
         self.admin = False
         rc, out = self.call("setup", "--project", self.proj)
         self.assertEqual(rc, 2)
         self.assertIn("Start-Process -Verb RunAs", out)
-        self.assertIn("-WorkingDirectory", out)
+        self.assertIn("cd /d", out)
+        self.assertNotIn("-WorkingDirectory", out)
         self.assertIn(self.proj.replace("'", "''"), out)
 
     def test_relative_project_resolved_against_launcher_cwd(self):

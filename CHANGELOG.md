@@ -7,20 +7,29 @@ First version.
 - `doctor`, `setup`, `undo` for the Windows PC; `wake`, `relay init|serve|status` for the always-on device.
 - Firewall: our rule allows TCP 3389 only from 100.64.0.0/10 and only on the `Tailscale` network adapter. Setup refuses
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
-  cannot be read. The audit covers every enabled inbound allow rule that can reach 3389 (TCP and UDP, port Any, ranges,
-  lists, the stock `RemoteDesktop-*` rules including UDP); setup closes the Public profile of the stock rules, doctor
-  reports any other rule that lets 3389 in from outside Tailscale. Without administrator rights doctor says the
-  firewall was not checked and prints the elevated command.
+  cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not
+  owner-scoped or package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 as a port,
+  range or list, or Any only when Program and Service are Any), so stock Windows 11 rules (Store, Windows Security,
+  Start ...) no longer fail it; a rule bound to the Tailscale adapter is fine and a rule with missing filters is only
+  a warning. Setup closes the Public profile of the stock rules; doctor reports any other rule that certainly lets
+  3389 in from outside Tailscale. Doctor says the firewall needs an administrator prompt only when reading it was
+  denied.
 - PowerShell values are quoted with every single-quote character (U+0027, U+2018, U+2019, U+201A, U+201B) doubled.
-- `undo.json` lives in `%ProgramData%\vobank-wake` (administrators/SYSTEM can write, set with `icacls`), every value
-  read from it is checked against an allowlist, adapter names must exist; invalid records are refused.
+- The undo record is one REG_SZ JSON value, `HKLM\SOFTWARE\Vobank\vobank-wake` `undo` (only administrators can
+  write there; no file, no `C:\ProgramData` folder a user could pre-create or turn into a junction). It is written
+  before any change, the first recorded value wins, every value is checked against an allowlist, and undo renames it
+  to `undo-done-<timestamp>`. `undo` validates step by step: a stale step (renamed adapter ...) is skipped with a
+  warning, the rest is restored, exit code 1; `undo --dry-run` only reads HKLM.
 - A setting that cannot be read before setup is recorded as unknown and left unchanged; an unsupported or unknown
   recorded value is skipped with a warning on undo instead of failing it.
-- The elevated command printed for non-admin runs is a working `Start-Process -Verb RunAs` line with the plugin folder
-  as working directory and a manual alternative; a relative `--project` is resolved against the caller's folder
+- The elevated command printed for non-admin runs changes into the plugin folder itself (an elevated cmd ignores
+  `-WorkingDirectory` and starts in System32): `cd /d "<root>" && "<python>" "-E" ...` with every argument
+  double-quoted (paths with `&`, spaces, apostrophes are safe; a `"` or `%` in a path is refused), as a
+  `Start-Process -Verb RunAs ... -ArgumentList '/k', '...'` line and as a manual cmd line; a relative `--project` is resolved against the caller's folder
   (`VOBANK_WAKE_CWD`, set by both launchers) and must exist.
 - Relay: binds only to Tailscale (100.64.0.0/10) or loopback without `--lan`; finds the Tailscale address without the
-  CLI (Termux); the pairing link uses the real address; answers `just_started` (503) like autopilot-remote and the page
+  CLI (Termux) and accepts it only when 100.100.100.100:53 answers a TCP connect within 1 s (not a carrier CGNAT
+  address); `--bind` with an IPv6 address is refused; the "relay just started" text exists in all 12 languages; the pairing link uses the real address; answers `just_started` (503) like autopilot-remote and the page
   retries; the first wake packet is sent before replying (502 `{"sent": false}` on failure, failures logged); at most
-  16 connections and a 5 s read timeout.
+  16 connections, 4 per client address, a 5 s read timeout and a 10 s overall deadline per connection (slowloris).
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

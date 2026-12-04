@@ -294,6 +294,78 @@ class Endpoints(ServerCase):
                 c.close()
             t.join(5)
 
+    def start(self, **kw):
+        srv = relay.make_server(self.relay, "127.0.0.1", 0, **kw)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+
+        def stop():
+            srv.shutdown()
+            srv.server_close()
+            t.join(5)
+        self.addCleanup(stop)
+        return srv.server_address[1]
+
+    def test_per_ip_cap_closes_the_fifth_connection_of_one_client(self):
+        self.assertEqual(relay.MAX_PER_IP, 4)
+        port = self.start(per_ip=2)
+        held = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(2)]
+        self.addCleanup(lambda: [c.close() for c in held])
+        extra = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.addCleanup(extra.close)
+        self.assertEqual(extra.recv(10), b"")   # same address, over its cap: closed at once
+        held[0].close()
+        for _ in range(100):   # its slot frees up again
+            c = socket.create_connection(("127.0.0.1", port), timeout=3)
+            self.addCleanup(c.close)
+            c.sendall(b"GET /nope HTTP/1.0\r\n\r\n")
+            if c.recv(20).startswith(b"HTTP/"):
+                break
+        else:
+            self.fail("not served after a slot freed up")
+
+    def test_slow_client_is_cut_off_by_the_overall_deadline_and_blocks_nobody(self):
+        import time
+        port = self.start(per_ip=2, deadline=1.0)
+        try:   # a second client address; 127.0.0.2 is loopback too on Windows and Linux
+            other = socket.socket()
+            other.bind(("127.0.0.2", 0))
+            other.close()
+        except OSError:
+            self.skipTest("127.0.0.2 cannot be used as a source address here")
+        slow = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(2)]   # fills its cap
+        self.addCleanup(lambda: [c.close() for c in slow])
+        t0 = time.time()
+        # a client from another address still gets its wake while the slow one hangs about
+        c = socket.socket()
+        c.settimeout(5)
+        c.bind(("127.0.0.2", 0))
+        c.connect(("127.0.0.1", port))
+        self.addCleanup(c.close)
+        h = sign_headers("POST", "/api/wake", b"", ts=int(self.now))
+        req = "POST /api/wake HTTP/1.0\r\nContent-Length: 0\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items())
+        c.sendall((req + "\r\n").encode())
+        self.assertTrue(c.recv(50).startswith(b"HTTP/1.0 200"))
+        self.assertEqual(self.udp.recv(200)[6:12], bytes.fromhex(MAC.replace(":", "")))
+        # the slow client dribbles a byte at a time (every read is quick, so no per-read timeout would fire)
+        slow[0].sendall(b"G")
+        slow[0].settimeout(5)
+        end = None
+        while time.time() - t0 < 4:
+            try:
+                slow[0].sendall(b"E")
+                time.sleep(0.2)
+            except OSError:
+                end = time.time() - t0
+                break
+        if end is None:
+            try:
+                end = time.time() - t0 if slow[0].recv(10) == b"" else None
+            except OSError:
+                end = time.time() - t0
+        self.assertIsNotNone(end, "the slow connection was not closed")
+        self.assertLess(end, 3.5)   # deadline 1 s, not the 5 s read timeout
+
     def test_read_timeout_is_short(self):
         self.assertEqual(relay.REQUEST_TIMEOUT, 5)
         self.assertEqual(relay.MAX_CONNECTIONS, 16)
@@ -320,15 +392,22 @@ class BindRules(unittest.TestCase):
 
     def test_explicit_bind_only_tailscale_or_loopback(self):
         no_ts = lambda: None
-        for ok in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "127.0.0.1", "::1"):
+        for ok in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "127.0.0.1"):
             self.assertEqual(relay.resolve_bind(ok, False, tailscale=no_ts), ok)
-        for bad in ("0", "", "0.0.0.0", "::", "192.168.1.5", "10.0.0.2", "100.128.0.1", "100.63.255.255",
+        for bad in ("0", "", "0.0.0.0", "192.168.1.5", "10.0.0.2", "100.128.0.1", "100.63.255.255",
                     "localhost", "example.com", "8.8.8.8"):
             if not bad:
                 continue
             with self.assertRaises(relay.BindError, msg=bad) as cm:
                 relay.resolve_bind(bad, False, tailscale=no_ts)
             self.assertIn("--lan", str(cm.exception))
+
+    def test_ipv6_bind_is_refused_with_a_clear_message(self):
+        for lan in (False, True):
+            for v6 in ("::1", "::", "fe80::1"):
+                with self.assertRaises(relay.BindError, msg=v6) as cm:
+                    relay.resolve_bind(v6, lan, tailscale=lambda: None)
+                self.assertIn("IPv4 only", str(cm.exception))
 
     def test_lan_allows_explicit_lan_address(self):
         self.assertEqual(relay.resolve_bind("192.168.1.5", True, tailscale=lambda: None), "192.168.1.5")
@@ -353,6 +432,17 @@ class TailscaleDetection(unittest.TestCase):
         def getsockname(self):
             return (self.ip, 54321)
 
+    @staticmethod
+    def probe_ok(log):
+        class Conn:
+            def close(self):
+                pass
+
+        def probe(addr, timeout=None):
+            log.append((addr, timeout))
+            return Conn()
+        return probe
+
     def factory(self, ip, fail=False):
         made = []
 
@@ -365,13 +455,27 @@ class TailscaleDetection(unittest.TestCase):
 
     def test_socket_fallback_uses_the_tailscale_dns_address(self):
         f = self.factory("100.101.102.103")
-        self.assertEqual(relay._tailscale_from_socket(f), "100.101.102.103")
+        probes = []
+        self.assertEqual(relay._tailscale_from_socket(f, self.probe_ok(probes)), "100.101.102.103")
         self.assertEqual(f.made[0].connected, ("100.100.100.100", 53))
+        self.assertEqual(probes, [(("100.100.100.100", 53), 1.0)])   # TCP probe, 1 s
 
     def test_socket_fallback_rejects_non_tailscale_and_errors(self):
-        self.assertIsNone(relay._tailscale_from_socket(self.factory("192.168.1.9")))
-        self.assertIsNone(relay._tailscale_from_socket(self.factory("0.0.0.0")))
-        self.assertIsNone(relay._tailscale_from_socket(self.factory("x", fail=True)))
+        probes = []
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("192.168.1.9"), self.probe_ok(probes)))
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("0.0.0.0"), self.probe_ok(probes)))
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("x", fail=True), self.probe_ok(probes)))
+        self.assertEqual(probes, [])
+
+    def test_carrier_cgnat_address_is_not_taken_without_the_tailnet_resolver(self):
+        def refused(addr, timeout=None):
+            raise OSError("timed out")
+        # 100.64/10 source address (carrier CGNAT) but 100.100.100.100:53 does not answer: no detection
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("100.88.1.2"), refused))
+        with self.assertRaises(relay.BindError) as cm:
+            relay.resolve_bind(None, False, tailscale=lambda: relay._tailscale_from_socket(
+                self.factory("100.88.1.2"), refused))
+        self.assertIn("--bind", str(cm.exception))
 
     def test_cli_missing_falls_back_to_socket(self):
         from unittest import mock
@@ -451,6 +555,21 @@ class ConfigAndCli(unittest.TestCase):
                 rc = relay.main(["serve", "--bind", "0.0.0.0", "--config", str(path)])
             self.assertEqual(rc, 2)
             self.assertIn("--lan", err.getvalue())
+
+
+class WebPage(unittest.TestCase):
+    def test_relay_starting_text_in_all_twelve_languages(self):
+        import re
+        text = (Path(relay.WEB_DIR) / "app.js").read_text(encoding="utf-8")
+        table = text.split("const T = {", 1)[1].split("\n};", 1)[0]
+        blocks = re.split(r"\n  '?([A-Za-z-]+)'?: \{", "\n" + table)
+        langs = dict(zip(blocks[1::2], blocks[2::2]))
+        self.assertEqual(sorted(langs), sorted(["en", "ru", "de", "es", "fr", "ja", "ko", "pl", "pt-BR", "tr", "uk",
+                                                "zh-CN"]))
+        for lang, body in langs.items():
+            m = re.search(r"starting: '([^']{10,})'", body)
+            self.assertIsNotNone(m, lang)
+        self.assertEqual(len({re.search(r"starting: '([^']+)'", b).group(1) for b in langs.values()}), 12)
 
 
 class MainCli(unittest.TestCase):
