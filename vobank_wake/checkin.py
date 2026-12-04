@@ -1199,6 +1199,12 @@ def cmd_test(argv: List[str]) -> int:
         return 2
     print("Published the wake word; checking the mailbox ...")
     res = run_check(cfg, stay=0)
+    for _ in range(2):   # ntfy may batch writes (~1 s): an empty first read right after publishing is not a failure
+        if res != "nothing":
+            break
+        _sleep(1.5)
+        cfg = load_config() or cfg
+        res = run_check(cfg, stay=0)
     if res == "woke":
         print("OK: the loop works (publish -> mailbox -> check). The real task does the same every %s min." % cfg["every"])
         return 0

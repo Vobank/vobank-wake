@@ -383,6 +383,23 @@ class RunTests(Base):
             with self.assertRaises(C.CheckinError):      # a network error the retry loop handles, not a crash
                 REAL_GET("https://ntfy.sh/x/json?poll=1", 1, 1024)
 
+    def test_checkin_test_waits_for_a_batched_mailbox(self):
+        c = self.cfg()
+        reads = []
+        real = C._http_get
+
+        def get(*a, **k):
+            reads.append(1)
+            if len(reads) == 1:
+                self.body = b""                                   # not written yet on the server
+            else:
+                self.body = msg("t1", c["word"], int(self.now)).encode()
+            return real(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get):
+            rc, out, err = self.cli("test")
+        self.assertEqual(rc, 0, err)
+        self.assertGreaterEqual(len(reads), 2)
+
     def test_forget_during_a_poll_is_not_undone(self):
         c = self.cfg()
         self.body = b""
