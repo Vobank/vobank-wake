@@ -27,11 +27,12 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from . import winpaths
 
 RULE_NAME = "vobank-wake-rdp-tailscale"
 RULE_DISPLAY = "vobank-wake RDP via Tailscale"
@@ -83,11 +84,12 @@ def _decode(raw: bytes) -> str:
 def _run(argv: List[str]) -> Tuple[int, str, str]:
     """The ONE place that runs a system command. Returns (rc, stdout, stderr).
 
-    A missing program gives rc 127; a timeout gives rc 124.
+    A missing program gives rc 127; a timeout gives rc 124.  argv[0] must be an absolute path from
+    :mod:`winpaths` (never a bare name: elevated code does not search PATH); the child gets a cleaned environment.
     """
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=60, env=winpaths.clean_env())
     except FileNotFoundError as e:
         return 127, "", str(e)
     except subprocess.TimeoutExpired:
@@ -156,7 +158,7 @@ def _q(s: str) -> str:
 
 def _ps(script: str) -> List[str]:
     """argv for a PowerShell command (changes)."""
-    return ["powershell", "-NoProfile", "-Command", script]
+    return [winpaths.powershell_exe(), "-NoProfile", "-Command", script]
 
 
 def _psq(script: str) -> List[str]:
@@ -255,7 +257,7 @@ def read_power(name: str) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
 
 def read_wake_armed() -> Tuple[Optional[List[str]], Optional[str]]:
     """Device names that may wake the PC, from ``powercfg /devicequery wake_armed``."""
-    rc, out, err = _run(["powercfg", "/devicequery", "wake_armed"])
+    rc, out, err = _run([winpaths.system_exe("powercfg.exe"), "/devicequery", "wake_armed"])
     if rc != 0:
         return None, (_oneline(err) or _oneline(out) or "powercfg failed (rc=%s)" % rc)
     names = [ln.strip() for ln in out.splitlines() if ln.strip() and ln.strip().upper() != "NONE"]
@@ -406,7 +408,7 @@ def read_tailscale_adapter() -> Optional[bool]:
 
 def read_tailscale() -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """(ip, dns name, problem). ip is None when Tailscale is missing or down."""
-    exe = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
+    exe = winpaths.tailscale_exe()
     rc, out, err = _run([exe, "ip", "-4"])
     if rc == 127:
         return None, None, "not installed"
@@ -422,27 +424,26 @@ def read_tailscale() -> Tuple[Optional[str], Optional[str], Optional[str]]:
 
 
 def vswhere_path() -> str:
-    """Location of vswhere.exe."""
-    pf = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
-    return os.path.join(pf, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    """Location of vswhere.exe (from Windows' Program Files (x86) folder, not from the environment)."""
+    return winpaths.vswhere_exe()
 
 
 def find_devenv() -> Optional[str]:
-    """Path of the latest devenv.exe via vswhere."""
+    """Path of the latest devenv.exe via vswhere; only an absolute devenv.exe under Program Files is accepted."""
     rc, out, _ = _run([vswhere_path(), "-latest", "-property", "productPath"])
     line = out.strip().splitlines()[0].strip() if out.strip() else ""
-    return line if rc == 0 and line else None
+    if rc != 0 or not line or not line.lower().endswith("devenv.exe") or not winpaths.in_program_files(line):
+        return None
+    return line
 
 
-def find_code() -> str:
-    """Path of VS Code (Code.exe if found, else the bare name ``code``)."""
-    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")):
-        if base:
-            p = os.path.join(base, "Programs", "Microsoft VS Code", "Code.exe") \
-                if base == os.environ.get("LOCALAPPDATA") else os.path.join(base, "Microsoft VS Code", "Code.exe")
-            if os.path.exists(p):
-                return p
-    return shutil.which("code") or "code"
+def find_code() -> Optional[str]:
+    """Absolute path of VS Code's code.cmd in a standard install location, else None (never a bare ``code``).
+    The per-user install is user-writable but it starts at the user's own sign-in, not elevated."""
+    for p in winpaths.vscode_candidates(os.environ.get("LOCALAPPDATA")):
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def _in_tailscale(part: str) -> bool:
@@ -755,7 +756,7 @@ def _reg_state(hive: str, path: str, name: str, kind: str = "dword") -> Tuple[An
 PROFILES = ("Domain", "Private", "Public", "Any")
 RULE_NAME_RE = re.compile(r"RemoteDesktop-[A-Za-z0-9._-]{1,100}")
 # exactly what setup writes: "<program>" "<target>", the program being a path to .exe/.cmd/.bat/.com (Visual Studio,
-# Code.exe, VS Code's code.cmd) or the bare command name code (find_code() falls back to it)
+# Code.exe, VS Code's code.cmd) or the bare command name code (older versions wrote it; still accepted so undo can restore it)
 RUN_VALUE_RE = re.compile(r'"(?:[^"\r\n]{1,500}\.(?:exe|cmd|bat|com)|code)"(?: "[^"\r\n]{1,500}"){0,4}', re.I)
 
 
@@ -783,7 +784,11 @@ def _plan_logon(project: str, editor: str, steps: List[Dict[str, Any]], warns: L
     left alone, so it never makes a later setup refuse."""
     target = solution_target(project)
     if editor == "code":
-        cmdline = '"%s" "%s"' % (find_code(), project)
+        code = find_code()
+        if not code:
+            warns.append("VS Code not found in a standard location; logon entry skipped (try --editor vs)")
+            return
+        cmdline = '"%s" "%s"' % (code, project)
     else:
         devenv = find_devenv()
         if not devenv:
@@ -853,7 +858,7 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
             steps.append({
                 "id": "wake_device", "title": "allow %s to wake the computer" % desc,
                 "old": {"devices": {desc: False}},
-                "ops": [_cmd_op(["powercfg", "/deviceenablewake", desc])]})
+                "ops": [_cmd_op([winpaths.system_exe("powercfg.exe"), "/deviceenablewake", desc])]})
 
     hb, hbwhy = _reg_state("HKLM", POWER_KEY, "HiberbootEnabled")
     if hb == UNKNOWN:
@@ -1473,7 +1478,7 @@ def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None) \
                          % (an, v))
     for dn, armed in (st.get("wake_device") or {}).get("devices", {}).items():
         if armed is False:
-            ops.append(("stop %s waking the computer" % dn, _cmd_op(["powercfg", "/devicedisablewake", dn])))
+            ops.append(("stop %s waking the computer" % dn, _cmd_op([winpaths.system_exe("powercfg.exe"), "/devicedisablewake", dn])))
         elif armed == UNKNOWN:
             warns.append("skipped the wake-armed device %s: its state was unknown (setup did not change it)" % dn)
     if "fast_startup" in st:

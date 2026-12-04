@@ -282,6 +282,23 @@ class Endpoints(ServerCase):
         self.assertEqual(rc, 2)
         self.assertIn("port %d is already in use (another relay running?)" % port, err.getvalue())
 
+    def test_serve_port_errors_are_told_apart(self):
+        import contextlib
+        import io
+        path = Path(self.tmp.name) / "p.json"
+        path.write_text(json.dumps({"mac": MAC, "secret": SECRET}))
+        for code, text in ((10013, "reserved by Windows or not allowed (try another, e.g. 8765)"),
+                           (10048, "already in use (another relay running?)")):
+            def boom(*a, code=code):
+                e = OSError(code, "fake")
+                e.winerror = code
+                raise e
+            err = io.StringIO()
+            with mock_patch(relay, "make_server", boom), contextlib.redirect_stderr(err):
+                rc = relay.main(["serve", "--bind", "127.0.0.1", "--port", "8123", "--config", str(path)])
+            self.assertEqual(rc, 2)
+            self.assertIn("port 8123 is " + text, err.getvalue())
+
     def test_log_path_next_to_config(self):
         p = Path(self.tmp.name) / "alt" / "relay.json"
         self.assertEqual(relay.log_path(p), p.parent / "wake.log")

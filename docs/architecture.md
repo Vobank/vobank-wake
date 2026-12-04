@@ -109,6 +109,10 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
   Requests are signed (no token on the wire), replayed requests rejected, wakes rate-limited and logged.
 - setup changes system settings only after the user's explicit yes, with an exact undo; it never touches passwords,
   accounts or BitLocker; it never disables the firewall, only adds one narrow rule.
+- Elevated code starts system tools only by absolute paths from Windows' known folders (`vobank_wake/winpaths.py`:
+  `GetSystemDirectoryW`, `SHGetKnownFolderPath`), never through PATH or environment variables such as
+  `ProgramFiles(x86)` (user-writable via HKCU\Environment); children get a cleaned environment. Tailscale and vswhere
+  only from their standard folders; devenv must lie under Program Files; VS Code only from standard install paths.
 - Limit: the elevated command runs Python and the plugin from folders the user can write to, so a non-admin process
   that can change those files could change what runs elevated. The HKLM record protects the undo data, not the code.
   For a stronger setup, install Python for all users and the plugin to a folder only administrators can write.

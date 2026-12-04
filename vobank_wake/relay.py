@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Optional
 from urllib.parse import quote, urlparse
 
-from . import __version__, magic
+from . import __version__, magic, winpaths
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 DEFAULT_PORT = 8765
@@ -578,8 +578,11 @@ def in_tailscale_range(ip: str) -> bool:
 
 
 def _tailscale_from_cli() -> Optional[str]:
-    for exe in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-                r"C:\Program Files\Tailscale\tailscale.exe"):
+    if os.name == "nt":
+        exes = (winpaths.tailscale_exe(),)   # Windows' Program Files folder only: no PATH lookup
+    else:
+        exes = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+    for exe in exes:
         try:
             out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
@@ -772,7 +775,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         srv = make_server(relay, bind, port)
     except OSError as e:
-        if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, "winerror", None) in (10048, 10013):
+        codes = {e.errno, getattr(e, "winerror", None)}
+        if codes & {errno.EACCES, 10013}:   # WSAEACCES: reserved/excluded port range or no permission
+            print(f"error: port {port} is reserved by Windows or not allowed (try another, e.g. 8765)", file=sys.stderr)
+            return 2
+        if codes & {errno.EADDRINUSE, 10048}:
             print(f"error: port {port} is already in use (another relay running?)", file=sys.stderr)
             return 2
         print(f"error: cannot listen on {bind}:{port}: {e}", file=sys.stderr)

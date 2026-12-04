@@ -8,10 +8,22 @@ import unittest
 from unittest import mock
 
 from vobank_wake import pcsetup as P
+from vobank_wake import winpaths
 
 FIX = os.path.join(os.path.dirname(__file__), "fixtures")
 DESC = "Intel(R) Ethernet Controller (3) I225-V #2"
-DEVENV = r"C:\VS\devenv.exe"
+SYS32 = r"C:\Windows\System32"
+PF = r"C:\Program Files"
+PF86 = r"C:\Program Files (x86)"
+DEVENV = PF + r"\Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe"
+POWERCFG = SYS32 + r"\powercfg.exe"
+POWERSHELL = SYS32 + r"\WindowsPowerShell\v1.0\powershell.exe"
+TAILSCALE = PF + r"\Tailscale\tailscale.exe"
+VSWHERE = PF86 + r"\Microsoft Visual Studio\Installer\vswhere.exe"
+
+
+def fake_known_folder(folder_id):
+    return {winpaths.FOLDERID_PROGRAM_FILES: PF, winpaths.FOLDERID_PROGRAM_FILES_X86: PF86}[folder_id]
 OLD_RUN = '"C:\\old\\app.exe" "C:\\old\\proj"'
 
 
@@ -62,9 +74,12 @@ class FakeSystem:
 
     def __call__(self, argv):
         self.calls.append(argv)
-        if argv[0] == "icacls":
+        if not os.path.isabs(argv[0]):
+            raise AssertionError("argv[0] must be an absolute path: %r" % (argv,))
+        exe = os.path.basename(argv[0]).lower()
+        if exe == "icacls.exe":
             raise AssertionError("the undo record lives in the registry: no ACL commands: %r" % (argv,))
-        if argv[0] == "powercfg":
+        if exe == "powercfg.exe":
             if argv[1] == "/devicequery":
                 return 0, "\n".join(self.armed) + "\n", ""
             if argv[1] == "/deviceenablewake":
@@ -74,9 +89,9 @@ class FakeSystem:
                 self.changes.append(argv)
                 self.armed = [a for a in self.armed if a != argv[2]]
             return 0, "", ""
-        if argv[0].endswith("vswhere.exe"):
+        if exe == "vswhere.exe":
             return 0, DEVENV + "\n", ""
-        if argv[0].endswith("tailscale") or argv[0].endswith("tailscale.exe"):
+        if exe == "tailscale.exe":
             if not self.tailscale:
                 return 127, "", "not found"
             if argv[1] == "ip":
@@ -133,6 +148,8 @@ class Base(unittest.TestCase):
         })
         self.admin = True
         for p in (mock.patch.object(P, "_run", lambda a: self.sys(a)),
+                  mock.patch.object(winpaths, "_system_directory", lambda: SYS32),
+                  mock.patch.object(winpaths, "_known_folder", fake_known_folder),
                   mock.patch.object(P, "REG", self.reg),
                   mock.patch.object(P, "_is_admin", lambda: self.admin),
                   mock.patch.object(P, "_is_windows", lambda: True)):
@@ -176,7 +193,7 @@ class SetupTests(Base):
     def test_argv_per_step(self):
         rc, out = self.call("setup", "--yes", "--project", self.proj)
         self.assertEqual(rc, 0, out)
-        ps = lambda s: ["powershell", "-NoProfile", "-Command", s]
+        ps = lambda s: [POWERSHELL, "-NoProfile", "-Command", s]
         ch = self.sys.changes
         self.assertIn(ps("Set-NetAdapterPowerManagement -Name 'Ethernet 2' -WakeOnMagicPacket Enabled"), ch)
         self.assertIn(ps("New-NetFirewallRule -Name 'vobank-wake-rdp-tailscale' -DisplayName "
@@ -193,7 +210,7 @@ class SetupTests(Base):
     def test_device_wake_argv_when_not_armed(self):
         self.sys.armed = ["HID Keyboard Device (004)"]
         self.call("setup", "--yes")
-        self.assertIn(["powercfg", "/deviceenablewake", DESC], self.sys.changes)
+        self.assertIn([POWERCFG, "/deviceenablewake", DESC], self.sys.changes)
 
     def test_folder_when_zero_or_two_solutions(self):
         open(os.path.join(self.proj, "b.sln"), "w").close()
@@ -201,6 +218,54 @@ class SetupTests(Base):
         os.remove(os.path.join(self.proj, "b.sln"))
         os.remove(os.path.join(self.proj, "game.sln"))
         self.assertEqual(P.solution_target(self.proj), self.proj)
+
+    def test_every_command_uses_an_absolute_path_from_windows_folders(self):
+        self.call("setup", "--yes", "--project", self.proj)
+        self.call("doctor")
+        self.call("undo")
+        self.assertTrue(self.sys.calls)
+        for argv in self.sys.calls:
+            self.assertTrue(os.path.isabs(argv[0]), argv)
+            self.assertTrue(argv[0].lower().startswith((SYS32.lower(), PF.lower(), PF86.lower())), argv)
+        self.assertIn(POWERSHELL, [a[0] for a in self.sys.calls])
+        self.assertIn(POWERCFG, [a[0] for a in self.sys.calls])
+        self.assertIn(TAILSCALE, [a[0] for a in self.sys.calls])
+        self.assertIn(VSWHERE, [a[0] for a in self.sys.calls])
+
+    def test_planted_tailscale_on_path_is_never_used(self):
+        planted = os.path.join(self.tmp.name, "tailscale.cmd")
+        open(planted, "w").close()
+        with mock.patch.dict(os.environ, {"PATH": self.tmp.name + os.pathsep + os.environ.get("PATH", "")}):
+            self.call("doctor")
+        ts = [a[0] for a in self.sys.calls if "tailscale" in a[0].lower()]
+        self.assertTrue(ts)
+        self.assertEqual(set(ts), {TAILSCALE})
+
+    def test_programfiles_x86_env_override_is_ignored(self):
+        with mock.patch.dict(os.environ, {"ProgramFiles(x86)": r"C:\evil", "ProgramFiles": r"C:\evil",
+                                          "windir": r"C:\evil", "SystemRoot": r"C:\evil"}):
+            self.assertEqual(P.vswhere_path(), VSWHERE)
+            self.assertEqual(winpaths.tailscale_exe(), TAILSCALE)
+            self.assertEqual(winpaths.powershell_exe(), POWERSHELL)
+            env = winpaths.clean_env()
+            self.assertEqual(env["windir"], r"C:\Windows")
+            self.assertEqual(env["ProgramFiles(x86)"], PF86)
+            self.assertNotIn("evil", env["PATH"])
+            self.call("setup", "--yes", "--project", self.proj)
+        self.assertNotIn("evil", " ".join(a[0] for a in self.sys.calls))
+
+    def test_devenv_must_be_under_program_files(self):
+        for bad in (r"C:\evil\devenv.exe", PF + r"\..\evil\devenv.exe", "devenv.exe", PF + r"\VS\cmd.exe"):
+            self.sys.__class__  # keep the fake; override only vswhere's answer
+            with mock.patch.object(P, "_run", lambda a, bad=bad: (0, bad + "\n", "")):
+                self.assertIsNone(P.find_devenv(), bad)
+
+    def test_vscode_only_from_standard_absolute_locations(self):
+        self.assertEqual(winpaths.vscode_candidates(r"C:\Users\me\AppData\Local"),
+                         [PF + r"\Microsoft VS Code\bin\code.cmd",
+                          r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd"])
+        with mock.patch.object(P.os.path, "isfile", lambda p: False):
+            self.assertIsNone(P.find_code())
 
     def test_vscode_entry(self):
         with mock.patch.object(P, "find_code", lambda: r"C:\vs\Code.exe"):
@@ -886,12 +951,12 @@ class UnknownValues(Base):
 
     def test_unreadable_wake_armed_list_is_not_changed(self):
         def failing(argv):
-            if argv[0] == "powercfg" and argv[1] == "/devicequery":
+            if argv[0] == POWERCFG and argv[1] == "/devicequery":
                 return 1, "", "powercfg failed"
             return self.sys(argv)
         with mock.patch.object(P, "_run", failing):
             self.call("setup", "--yes")
-        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
+        self.assertFalse([c for c in self.sys.changes if c[0] == POWERCFG])
         self.assertEqual(self.read_undo()["steps"]["wake_device"]["devices"], {DESC: P.UNKNOWN})
 
     def test_undo_skips_unknown_and_unsupported_with_warning(self):
@@ -909,7 +974,7 @@ class UnknownValues(Base):
         self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], "keep")
         self.assertEqual([w[3] for w in self.sys_writes() if w[0] == "set"], ["UserAuthentication"])
         self.assertFalse([c for c in self.sys.changes if "Set-NetAdapterPowerManagement" in c[-1]])
-        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
+        self.assertFalse([c for c in self.sys.changes if c[0] == POWERCFG])
 
 
 class ElevatedAndProject(Base):
@@ -1212,7 +1277,7 @@ class Round4(Base):
             rc, out = self.call("undo")
         self.assertEqual(rc, 1, out)
         self.assertIn("skipped step wake_device", out)
-        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
+        self.assertFalse([c for c in self.sys.changes if c[0] == POWERCFG])
 
     def test_stale_adapter_name_is_skipped_with_warning(self):
         self.write_undo({"version": 1, "steps": {"wake_magic": {"adapters": {"Gone 9": "Disabled"}},
@@ -1222,7 +1287,7 @@ class Round4(Base):
         self.assertEqual(rc, 1, out)
         self.assertIn("skipped step wake_magic", out)
         self.assertIn("skipped step wake_device", out)
-        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg" or "PowerManagement" in c[-1]])
+        self.assertFalse([c for c in self.sys.changes if c[0] == POWERCFG or "PowerManagement" in c[-1]])
         self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)
 
     def test_rdp_refused_when_a_group_policy_rule_still_reaches_3389(self):
