@@ -330,7 +330,7 @@ def validate_config(cfg: Any) -> Dict[str, Any]:
     for k in ("last_id", "last_error"):
         if k in cfg and not isinstance(cfg[k], str):
             bad(k, "text")
-    for k in ("last_check", "last_wake", "last_msg_time", "baseline_time"):
+    for k in ("last_check", "last_wake", "last_msg_time", "baseline_time", "clock_offset"):
         if k in cfg and not _num(cfg[k]):
             bad(k, "a number")
     return cfg
@@ -520,6 +520,8 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     reachable then; press again).  Ages are measured on the ntfy server's clock (HTTP ``Date``), else the PC's."""
     body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
     server_now = getattr(body, "date", None)
+    if server_now is not None:
+        cfg["clock_offset"] = round(server_now - _now(), 1)   # server minus PC: used when a hold ends
     if cfg.get("baseline_source") == "pc" and server_now is not None:
         # the PC clock may be off: keep the moment of enable, moved onto the server's clock by the measured offset
         # (replacing it with "now" would drop a press made between an offline enable and this first good poll)
@@ -677,6 +679,13 @@ def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
     except CheckinError as e:
         log("acknowledgement not sent: %s" % e)
     reason = keep_awake(hours)
+    if reason != "none":
+        # presses made while the PC was already awake are not new wakes: the floor moves to the end of the hold
+        # (on the server's clock when its offset is known), so a sleep or release is not undone at the next check
+        fresh = load_config() or cfg
+        fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0))
+        fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
+        save_config(fresh)
     log({"done": "stay period over", "none": "no hold requested",
          "stopped": "hold released by `checkin release`",
          "slept": "the PC went to sleep; hold released"}.get(reason, reason))

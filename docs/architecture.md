@@ -112,10 +112,12 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   Command: `<python(w)> -E -s -m vobank_wake checkin run`, working dir = plugin folder, all paths absolute.
   ExecutionTimeLimit is stay + 1 h (not 5 min): the process itself holds the PC awake after a wake, and a shorter
   limit would kill it; `IgnoreNew` skips the repetitions that fall inside the hold.
-- `checkin run`: GET `<server>/<topic>/json?poll=1&since=<last id | 15m>` (https only, 10 s timeout, TLS verified, no
+- `checkin run`: GET `<server>/<topic>/json?poll=1&since=<last id | (2 x every + wake_grace) m>` (https only, 10 s timeout, TLS verified, no
   redirect to http, 256 KiB cap, retries for ~45 s while the network comes up). A message whose text equals the word
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
-  posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
+  posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. When a
+  hold ends (stay over, release, sleep) the baseline moves to that moment (server clock via the last measured offset):
+  presses made while the PC was already awake never wake it again later. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
 - Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`, `baseline_source: "pc"`; the first good poll moves it onto the server's clock by the
   measured offset (HTTP `Date` minus the PC clock), minus 60 s, and sets `"server"`; messages below the baseline are logged "ignored: older than the baseline"). A wake older

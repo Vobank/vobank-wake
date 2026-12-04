@@ -304,6 +304,18 @@ class PollTests(Base):
 
 
 class RunTests(Base):
+    def test_a_press_made_during_a_hold_does_not_wake_again_after_it(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        with mock.patch.object(C, "keep_awake", return_value="slept"):
+            self.assertEqual(C.run_check(c), "woke")            # first press: woke, then the user slept the PC
+        hold_end = self.now
+        c = C.load_config()
+        self.assertGreaterEqual(c["baseline_time"], hold_end - 1)
+        self.now += 600                                           # the next scheduled check
+        self.body = msg("p2", c["word"], hold_end - 120).encode()   # pressed again while the PC was already awake
+        self.assertEqual(C.run_check(c), "nothing")
+
     def test_nothing_exits_quickly_without_keep_awake(self):
         c = self.cfg()
         self.body = msg("a", "hi", self.now).encode()
