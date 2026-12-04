@@ -7,7 +7,7 @@ exits at once and Windows puts the PC back to sleep.  The topic and the wake wor
 can only wake the PC (Remote Desktop still needs Tailscale and the Windows password).
 
 Standard library only.  Tests replace :func:`_run`, :func:`_http_get`, :func:`_http_post`,
-:func:`_set_execution_state`, :func:`_sleep`, :func:`_monotonic`, :func:`_awake_clocks`, :func:`_pid_alive` and :func:`data_dir` (the seams); they never create
+:func:`_set_execution_state`, :func:`_sleep`, :func:`_monotonic`, :func:`_awake_clocks`, :func:`_pid_alive`, :func:`_proc_start` and :func:`data_dir` (the seams); they never create
 a real task and never reach the network.
 """
 from __future__ import annotations
@@ -208,6 +208,44 @@ def _awake_clocks() -> Optional[Tuple[float, float]]:
         return None
 
 
+def _proc_start(pid: int) -> Optional[int]:
+    """The process creation time (Windows FILETIME ticks; Linux /proc start ticks) or None when unknown."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            k.OpenProcess.restype = ctypes.c_void_p
+            h = k.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return None
+            try:
+                t = [wintypes.FILETIME() for _ in range(4)]
+                if not k.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(x) for x in t]):
+                    return None
+                return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+            finally:
+                k.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            return None
+    try:
+        with open("/proc/%d/stat" % int(pid), encoding="utf-8") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _holder_alive(h: Dict[str, Any]) -> bool:
+    """The holder is alive AND is the same process (a reused pid has another creation time)."""
+    if not _pid_alive(h["pid"]):
+        return False
+    rec = h.get("ctime")
+    if not isinstance(rec, int) or isinstance(rec, bool):
+        return True
+    cur = _proc_start(h["pid"])
+    return cur is None or cur == rec
+
+
 def _pid_alive(pid: int) -> bool:
     """Is a process with this pid running?  Unknown answers count as alive."""
     if sys.platform == "win32":
@@ -286,6 +324,8 @@ def validate_config(cfg: Any) -> Dict[str, Any]:
         bad("stay", "a number of hours 0.5..24")
     if "wake_grace" in cfg and not (_num(cfg["wake_grace"]) and 0 <= cfg["wake_grace"] <= 240):
         bad("wake_grace", "minutes 0..240")
+    if "baseline_source" in cfg and cfg["baseline_source"] not in ("pc", "server"):
+        bad("baseline_source", "pc or server")
     for k in ("last_id", "last_error"):
         if k in cfg and not isinstance(cfg[k], str):
             bad(k, "text")
@@ -443,7 +483,8 @@ def phone_url(cfg: Dict[str, Any]) -> str:
 
 
 def parse_messages(body: bytes, word: str, last_id: Optional[str] = None,
-                   last_time: Optional[int] = None) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+                   last_time: Optional[int] = None,
+                   dropped: Optional[List[Dict[str, Any]]] = None) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """(newest wake message or None, newest message of any kind or None) from ntfy's JSON lines.
 
     Bad lines, non-message events and other texts are ignored.  A wake message counts only when its text equals the
@@ -460,7 +501,11 @@ def parse_messages(body: bytes, word: str, last_id: Optional[str] = None,
             continue
         if newest is None or m["time"] >= newest["time"]:
             newest = m
-        if m["message"] != word or m["id"] == last_id or (last_time is not None and m["time"] < last_time):
+        if m["message"] != word or m["id"] == last_id:
+            continue
+        if last_time is not None and m["time"] < last_time:
+            if dropped is not None:
+                dropped.append(m)
             continue
         if wake is None or m["time"] >= wake["time"]:
             wake = m
@@ -473,15 +518,20 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     A wake older than 2 * ``every`` + ``wake_grace`` minutes (it survives one missed check) is dropped (the PC was not
     reachable then; press again).  Ages are measured on the ntfy server's clock (HTTP ``Date``), else the PC's."""
     body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
+    server_now = getattr(body, "date", None)
+    if cfg.get("baseline_source") == "pc" and server_now is not None:
+        cfg["baseline_time"], cfg["baseline_source"] = int(server_now) - 60, "server"   # the PC clock may be off
     floor = [t for t in (cfg.get("last_msg_time"), cfg.get("baseline_time")) if t is not None]
-    wake, newest = parse_messages(body, cfg["word"], cfg.get("last_id"), max(floor) if floor else None)
+    dropped: List[Dict[str, Any]] = []
+    wake, newest = parse_messages(body, cfg["word"], cfg.get("last_id"), max(floor) if floor else None, dropped)
+    for m in dropped:
+        log("ignored: older than the baseline (message %s from %s)" % (m["id"], _ts(m["time"])))
     if getattr(body, "truncated", False):
         log("mailbox answer truncated at %d bytes; processed up to the last complete message" % RESPONSE_CAP)
     if newest is not None:
         cfg["last_id"], cfg["last_msg_time"] = newest["id"], newest["time"]
     if wake is not None:
         limit = (2 * cfg.get("every", DEFAULT_EVERY) + cfg.get("wake_grace", DEFAULT_GRACE)) * 60
-        server_now = getattr(body, "date", None)
         if (_now() if server_now is None else server_now) - wake["time"] > limit:
             log("ignored a wake word from %s: older than %d min (the PC was off or signed out; press again)"
                 % (_ts(wake["time"]), limit // 60))
@@ -517,13 +567,13 @@ def _rm(path: str) -> None:
 def hold_info() -> Optional[Dict[str, Any]]:
     """The running hold (pid, start, end) or None; a record past its end time or whose holder is dead is stale."""
     h = _hold_record()
-    return h if h is not None and _pid_alive(h["pid"]) else None
+    return h if h is not None and _holder_alive(h) else None
 
 
 def hold_ended() -> bool:
     """True when a hold record is still current but its holder process is gone."""
     h = _hold_record()
-    return h is not None and not _pid_alive(h["pid"])
+    return h is not None and not _holder_alive(h)
 
 
 def _hold_record() -> Optional[Dict[str, Any]]:
@@ -563,7 +613,11 @@ def keep_awake(hours: float) -> str:
     try:
         os.makedirs(data_dir(), exist_ok=True)
         with open(hold_path(), "w", encoding="utf-8", newline="\n") as f:
-            json.dump({"pid": os.getpid(), "start": start, "end": start + hours * 3600}, f)
+            rec = {"pid": os.getpid(), "start": start, "end": start + hours * 3600}
+            ct = _proc_start(os.getpid())
+            if ct is not None:
+                rec["ctime"] = ct
+            json.dump(rec, f)
     except OSError:
         pass
     _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
@@ -694,8 +748,9 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
         if re.search(r"\(S3\)", joined):
             out.append(_chk("checkin_sleep", "ok", "Sleep (S3) is available"))
         elif re.search(r"S0 Low Power Idle", joined, re.I):
-            out.append(_chk("checkin_sleep", "warn", "only modern standby (S0 low power idle) is available; "
-                            "timer wake usually works but test it", "run: vobank-wake checkin test, then sleep the PC"))
+            out.append(_chk("checkin_sleep", "warn", "this PC uses Modern Standby; the hold may not notice a sleep "
+                            "- use `checkin release` before putting it to sleep",
+                            "run: vobank-wake checkin test, then sleep the PC"))
         else:
             out.append(_chk("checkin_sleep", "FAIL", "no Sleep state is available (only hibernate or none)",
                             "enable S3 / 'Sleep' in the BIOS, or use a device at home"))
@@ -795,10 +850,12 @@ def cmd_enable(argv: List[str]) -> int:
         if a.stay is not None or "stay" not in cfg:
             cfg["stay"] = DEFAULT_STAY if a.stay is None else a.stay
         cfg.pop("baseline_time", None)
+        cfg.pop("baseline_source", None)
         try:
             poll_once(cfg)          # baseline: whatever is in the mailbox now is not a wake request
         except CheckinError:
             cfg["baseline_time"] = int(_now())      # unreachable: ignore messages older than now
+            cfg["baseline_source"] = "pc"           # replaced by the server's clock on the first good poll
         save_config(cfg)
         xml = build_task_xml(python_for_task(), package_root(), cfg["every"], float(cfg["stay"]), _current_user())
         xml_path = os.path.join(data_dir(), "checkin-task.xml")

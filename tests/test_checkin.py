@@ -32,6 +32,7 @@ class Base(unittest.TestCase):
         self.body = b""
         self.get_error = None
         self.alive = True
+        self.pstart = None
         self.runs = []
         self.run_result = (0, "", "")
         for name, val in [("data_dir", lambda: self.tmp.name), ("_now", lambda: self.now),
@@ -39,7 +40,7 @@ class Base(unittest.TestCase):
                           ("_http_get", self.fake_get), ("_http_post", self.fake_post),
                           ("_set_execution_state", lambda f: self.states.append(f) or 1),
                           ("_run", self.fake_run), ("_awake_clocks", lambda: None),
-                          ("_pid_alive", lambda pid: self.alive)]:
+                          ("_pid_alive", lambda pid: self.alive), ("_proc_start", lambda pid: self.pstart)]:
             p = mock.patch.object(C, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -481,6 +482,22 @@ class HoldTests(Base):
             C.keep_awake(0.5)
         self.assertIn("hold:   active", out[0])
 
+    def test_reused_pid_is_not_the_holder(self):
+        self.pstart = 111
+        with open(C.hold_path(), "w") as f:
+            json.dump({"pid": 4242, "start": self.now - 10, "end": self.now + 1000, "ctime": 111}, f)
+        self.assertEqual(C.hold_info()["pid"], 4242)
+        self.pstart = 222                      # another process now owns the pid
+        self.assertIsNone(C.hold_info())
+        self.assertTrue(C.hold_ended())
+
+    def test_hold_records_creation_time(self):
+        self.pstart = 777
+        seen = []
+        with mock.patch.object(C, "_sleep", self.sleeper(on_step=lambda n: seen.append(C._hold_record()) if n == 1 else None)):
+            C.keep_awake(0.5)
+        self.assertEqual(seen[0]["ctime"], 777)
+
     def test_stale_hold_ignored(self):
         with open(C.hold_path(), "w") as f:
             f.write('{"pid": 1, "start": 1, "end": 2}')
@@ -533,6 +550,30 @@ class ConfigTests(Base):
         self.assertEqual(rc, 0)
         self.assertEqual(C.load_config()["baseline_time"], self.now)
         self.assertIn("checkin release", out)
+
+
+class FastClockTests(Base):
+    def test_pc_baseline_replaced_by_server_clock(self):
+        real = self.now
+        self.now = real + 1800                 # PC clock 30 min fast
+        self.get_error = "down"
+        self.assertEqual(self.cli("enable")[0], 0)
+        c = C.load_config()
+        self.assertEqual((c["baseline_time"], c["baseline_source"]), (self.now, "pc"))
+        self.get_error = None
+        body = C._Body(msg("p", c["word"], real + 10).encode())
+        body.date = float(real + 20)
+        self.body = body
+        self.assertEqual(C.run_check(c, stay=0), "woke")
+        c = C.load_config()
+        self.assertEqual((c["baseline_time"], c["baseline_source"]), (real + 20 - 60, "server"))
+
+    def test_baseline_drop_is_logged(self):
+        c = self.cfg(baseline_time=self.now - 5, baseline_source="server")
+        self.body = msg("o", "wake-abcdefgh", self.now - 6).encode()
+        self.assertIsNone(C.poll_once(c))
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("ignored: older than the baseline", f.read())
 
 
 class StatusDisableTests(Base):

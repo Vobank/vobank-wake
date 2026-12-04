@@ -117,12 +117,15 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
   posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
-- Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`). A wake older
+- Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`, `baseline_source: "pc"`; the first good poll replaces it with the HTTP `Date` minus
+  60 s and sets `"server"`; messages below the baseline are logged "ignored: older than the baseline"). A wake older
   than 2 x `every` + `wake_grace` (15) min is dropped but marked seen; its age uses the poll response's HTTP `Date`
   (PC clock if absent). The hold loop steps 5 s; each step checks the stop
   file (`checkin release` / `disable` create it; no process killing) and sleep: Windows `GetTickCount64` minus
   `QueryUnbiasedInterruptTime` growing > 60 s = the PC slept (immune to clock corrections; elsewhere wall vs monotonic,
-  jump > 90 s): release and exit. `hold_info` also checks the holder pid is alive (`_pid_alive`); a dead one shows
+  jump > 90 s): release and exit. Check-in targets S3 sleep: with Modern Standby (S0ix) the unbiased clock may keep
+  counting, so the hold may miss a sleep (doctor warns; use `checkin release` first). `hold_info` also checks the
+  holder pid is alive (`_pid_alive`) and has the recorded creation time (`ctime`, `_proc_start`; pid reuse); a dead one shows
   "none (the last holder ended)". All output streams use errors="replace" (piped cp1252). `checkin-hold.json` holds pid/start/end. The poll reads the answer
   line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
   `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
