@@ -9,7 +9,8 @@ First version.
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
   cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not
   owner-scoped or package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 as a port,
-  range or list, or Any only when Program and Service are Any), so stock Windows 11 rules (Store, Windows Security,
+  range or list, or Any; read from the ActiveStore so GPO/MDM rules count; it flags rules that can let Remote Desktop
+  in, not every open port), so stock Windows 11 rules (Store, Windows Security,
   Start ...) no longer fail it; a rule bound to the Tailscale adapter is fine and a rule with missing filters is only
   a warning. Setup closes the Public profile of the stock rules; doctor reports any other rule that certainly lets
   3389 in from outside Tailscale. Doctor says the firewall needs an administrator prompt only when reading it was
@@ -31,5 +32,6 @@ First version.
   CLI (Termux) and accepts it only when 100.100.100.100:53 answers a TCP connect within 1 s (not a carrier CGNAT
   address); `--bind` with an IPv6 address is refused; the "relay just started" text exists in all 12 languages; the pairing link uses the real address; answers `just_started` (503) like autopilot-remote and the page
   retries; the first wake packet is sent before replying (502 `{"sent": false}` on failure, failures logged); at most
-  16 connections, 4 per client address, a 5 s read timeout and a 10 s overall deadline per connection (slowloris).
+  32 connections, 12 per client address (extra ones wait 2 s for a slot), a 5 s read timeout and a 10 s overall deadline per connection (slowloris).
+- `undo` restores every value it recorded; skipped or unknown steps are named in its output. Setup refuses to run over an unreadable or invalid undo record instead of overwriting it.
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

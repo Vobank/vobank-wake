@@ -55,8 +55,10 @@ WAKE_WINDOW = 600       # ... per 10 minutes
 STATUS_CACHE = 3.0      # seconds
 STATUS_TIMEOUT = 1.5    # seconds for the TCP connect
 REQUEST_TIMEOUT = 5      # seconds a client may take to send its request (slowloris)
-MAX_CONNECTIONS = 16    # simultaneous connections; further ones are closed at once
-MAX_PER_IP = 4          # simultaneous connections from one client address
+MAX_CONNECTIONS = 32    # simultaneous connections; further ones wait ADMIT_WAIT seconds, then are closed
+MAX_PER_IP = 12         # simultaneous connections from one client address (a browser opens several)
+ADMIT_WAIT = 2.0        # seconds an extra connection waits for a free slot
+MAX_WAITING = 64        # connections waiting for a slot at once; more are closed at once
 CONNECTION_DEADLINE = 10.0   # seconds a connection may live in total (not per read): a slow client is cut off
 TAILSCALE_DNS = ("100.100.100.100", 53)   # answers only inside the tailnet
 PROBE_TIMEOUT = 1.0
@@ -384,18 +386,22 @@ def make_handler(relay: Relay):
 
 class BoundedServer(ThreadingHTTPServer):
     """A threading server that serves at most `max_connections` connections at once and `per_ip` per client
-    address; an extra connection is closed immediately. Each connection also has an overall `deadline` (seconds,
+    address; an extra connection waits up to `admit_wait` seconds for a slot, then is closed. Each connection also has an overall `deadline` (seconds,
     not per read): when it passes, the socket is shut down, so a slow client (slowloris) cannot hold a slot."""
 
     daemon_threads = True
 
     def __init__(self, addr: Any, handler: Any, max_connections: int = MAX_CONNECTIONS,
-                 per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE) -> None:
+                 per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE,
+                 admit_wait: float = ADMIT_WAIT) -> None:
         super().__init__(addr, handler)
-        self._slots = threading.BoundedSemaphore(max_connections)
+        self._max = max_connections
         self._per_ip_max = per_ip
         self._deadline = deadline
-        self._ip_lock = threading.Lock()
+        self._admit_wait = admit_wait
+        self._cond = threading.Condition()
+        self._total = 0
+        self._waiting = 0
         self._per_ip: Dict[str, int] = {}
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -403,58 +409,60 @@ class BoundedServer(ThreadingHTTPServer):
             return   # a client that vanished or was cut off by the deadline is not worth a traceback
         super().handle_error(request, client_address)
 
-    def _take_ip(self, ip: str) -> bool:
-        with self._ip_lock:
-            if self._per_ip.get(ip, 0) >= self._per_ip_max:
+    def _admit(self, ip: str) -> bool:
+        """Wait up to ``admit_wait`` seconds for a free slot (total and for this address); False when none came."""
+        with self._cond:
+            if self._waiting >= MAX_WAITING:
                 return False
-            self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
-            return True
+            self._waiting += 1
+            try:
+                ok = self._cond.wait_for(lambda: self._total < self._max and self._per_ip.get(ip, 0) < self._per_ip_max,
+                                         self._admit_wait)
+            finally:
+                self._waiting -= 1
+            if ok:
+                self._total += 1
+                self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+            return ok
 
-    def _drop_ip(self, ip: str) -> None:
-        with self._ip_lock:
+    def _release(self, ip: str) -> None:
+        with self._cond:
+            self._total -= 1
             n = self._per_ip.get(ip, 0) - 1
             if n > 0:
                 self._per_ip[ip] = n
             else:
                 self._per_ip.pop(ip, None)
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        ip = str(client_address[0])
-        if not self._take_ip(ip):
-            self.shutdown_request(request)
-            return
-        if not self._slots.acquire(blocking=False):
-            self._drop_ip(ip)
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            self._drop_ip(ip)
-            raise
+            self._cond.notify_all()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
+        ip = str(client_address[0])
+
         def expire() -> None:
             try:
                 request.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        timer = threading.Timer(self._deadline, expire)
+        timer = threading.Timer(self._deadline, expire)   # the deadline also covers the wait for a slot
         timer.daemon = True
         timer.start()
         try:
-            super().process_request_thread(request, client_address)
+            if not self._admit(ip):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._release(ip)
         finally:
             timer.cancel()
-            self._slots.release()
-            self._drop_ip(str(client_address[0]))
 
 
 def make_server(relay: Relay, bind: str, port: int, max_connections: int = MAX_CONNECTIONS,
-                per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE) -> ThreadingHTTPServer:
+                per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE,
+                admit_wait: float = ADMIT_WAIT) -> ThreadingHTTPServer:
     """An HTTP server for `relay` on bind:port (port 0 picks a free one). Not started."""
-    return BoundedServer((bind, port), make_handler(relay), max_connections, per_ip, deadline)
+    return BoundedServer((bind, port), make_handler(relay), max_connections, per_ip, deadline, admit_wait)
 
 
 # ------------------------------------------------------------------------------------------- binding rules

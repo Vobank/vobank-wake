@@ -258,13 +258,13 @@ def read_wake_armed() -> Tuple[Optional[List[str]], Optional[str]]:
 
 FIREWALL_PS = (
     "$ErrorActionPreference='Stop'; "
-    "$rules=@{}; Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | "
+    "$rules=@{}; Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True | "
     "ForEach-Object { $rules[[string]$_.InstanceID]=$_ }; "
-    "$port=@{}; Get-NetFirewallPortFilter -All | ForEach-Object { $port[[string]$_.InstanceID]=$_ }; "
-    "$addr=@{}; Get-NetFirewallAddressFilter -All | ForEach-Object { $addr[[string]$_.InstanceID]=$_ }; "
-    "$app=@{}; Get-NetFirewallApplicationFilter -All | ForEach-Object { $app[[string]$_.InstanceID]=$_ }; "
-    "$svc=@{}; Get-NetFirewallServiceFilter -All | ForEach-Object { $svc[[string]$_.InstanceID]=$_ }; "
-    "$ifc=@{}; Get-NetFirewallInterfaceFilter -All | ForEach-Object { $ifc[[string]$_.InstanceID]=$_ }; "
+    "$port=@{}; Get-NetFirewallPortFilter -PolicyStore ActiveStore -All | ForEach-Object { $port[[string]$_.InstanceID]=$_ }; "
+    "$addr=@{}; Get-NetFirewallAddressFilter -PolicyStore ActiveStore -All | ForEach-Object { $addr[[string]$_.InstanceID]=$_ }; "
+    "$app=@{}; Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -All | ForEach-Object { $app[[string]$_.InstanceID]=$_ }; "
+    "$svc=@{}; Get-NetFirewallServiceFilter -PolicyStore ActiveStore -All | ForEach-Object { $svc[[string]$_.InstanceID]=$_ }; "
+    "$ifc=@{}; Get-NetFirewallInterfaceFilter -PolicyStore ActiveStore -All | ForEach-Object { $ifc[[string]$_.InstanceID]=$_ }; "
     "@($rules.Keys | ForEach-Object { $r=$rules[$_]; [pscustomobject]@{Name=[string]$r.Name;"
     "Display=[string]$r.DisplayName;Profile=[string]$r.Profile;Owner=[string]$r.Owner;"
     "Package=[string]$app[$_].Package;"
@@ -322,8 +322,6 @@ def reach(rule: Dict[str, Any]) -> str:
         return NO
     ports = rule.get("LocalPort") or "Any"
     if not port_covers(ports):
-        return NO
-    if ports.strip().lower() == "any" and not (_is_any(prog) and _is_any(svc)):
         return NO
     return YES
 
@@ -713,7 +711,7 @@ def _reg_state(hive: str, path: str, name: str, kind: str = "dword") -> Tuple[An
 
 PROFILES = ("Domain", "Private", "Public", "Any")
 RULE_NAME_RE = re.compile(r"RemoteDesktop-[A-Za-z0-9._-]{1,100}")
-RUN_VALUE_RE = re.compile(r'"[^"\r\n]{1,500}\.exe" "[^"\r\n]{1,500}"', re.I)
+RUN_VALUE_RE = re.compile(r'"[^"\r\n]{1,500}\.(?:exe|cmd|bat|com)"(?: "[^"\r\n]{1,500}"){0,4}', re.I)
 
 
 def _valid_profile(v: Any) -> bool:
@@ -893,16 +891,20 @@ def read_undo_record() -> Optional[str]:
 def save_undo(steps: List[Dict[str, Any]]) -> None:
     """Merge the old values of ``steps`` into the HKLM undo record (first recorded value wins; an ``unknown`` one
     is replaced by a later real value) and write it back as one REG_SZ JSON value, before anything is changed.
-    An existing record that is not valid is ignored (not merged), never trusted."""
+    An existing record that is not valid is never overwritten: SetupError (setup is refused)."""
     doc: Dict[str, Any] = {"version": 1, "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": {}}
     raw = read_undo_record()
     if raw is not None:
         try:
             prev = json.loads(raw)
-            if isinstance(prev, dict) and not validate_undo(prev, None):
-                doc = prev
         except ValueError:
-            pass
+            prev = None
+        top, per = validate_undo_steps(prev, None) if isinstance(prev, dict) else (["not a JSON object"], {})
+        if top or per:
+            raise SetupError("the existing undo record at %s is unreadable or invalid, so setup will not overwrite "
+                             "it (it holds the original values). Run `undo` first, or remove it deliberately "
+                             "with: reg delete \"HKLM\\%s\" /v %s" % (_undo_where(), UNDO_KEY, UNDO_VALUE))
+        doc = prev
     for s in steps:
         old = doc["steps"].get(s["id"])
         if old is None or (_has_unknown(old) and not _has_unknown(s["old"])):
@@ -927,14 +929,14 @@ def _elevated_command(args: List[str]) -> Tuple[str, str]:
 
     An elevated cmd ignores -WorkingDirectory and starts in System32, so the command changes into the plugin folder
     itself: ``cd /d "<root>" && "<python>" "-E" ... ``. Every argument is double-quoted. The PowerShell line passes
-    that text through ``Start-Process -ArgumentList '/k', '<text>'`` with every single-quote character doubled.
-    ``cmd /k`` keeps the new window open so the output can be read. SetupError for a value with a double quote."""
+    that text through ``Start-Process -ArgumentList '/d', '/k', '<text>'`` with every single-quote character doubled.
+    ``cmd /d /k`` (no AutoRun) keeps the new window open so the output can be read. SetupError for a value with a double quote."""
     root = _package_root()
     if '"' in root or "%" in root:
         raise SetupError("the plugin folder path cannot be put into a command line: %s" % root)
     full = [sys.executable, "-E", "-s", "-m", "vobank_wake"] + list(args)
     cmdline = 'cd /d "%s" && %s' % (root, " ".join(_winq(a) for a in full))
-    ps = "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/k', %s" % _q(cmdline)
+    ps = "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/k', %s" % _q(cmdline)
     return ps, cmdline
 
 
@@ -1020,7 +1022,7 @@ def cmd_setup(argv: List[str]) -> int:
             return 1
     try:
         save_undo(steps)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, SetupError) as e:
         print("error: cannot save the undo record, so nothing was changed: %s" % e)
         return 1
     failed = 0
@@ -1084,8 +1086,8 @@ def validate_undo_steps(doc: Any, adapters: Optional[List[Dict[str, str]]]) -> T
             elif v not in ("Enabled", "Disabled", "Unsupported", UNKNOWN):
                 errs.append("wake_magic: unexpected value %r" % (v,))
             elif v in ("Enabled", "Disabled") and names is not None and st["adapter"] not in names:
-                errs.append("wake_magic: network adapter %r does not exist on this PC (delete the wake_magic "
-                            "entry from the record as an administrator if the card was removed)" % st["adapter"])
+                errs.append("wake_magic: network adapter %r does not exist on this PC (undo skips this step "
+                            "and leaves the card as it is; its old value stays in the record)" % st["adapter"])
         elif sid == "wake_device":
             if not _clean_name(st.get("device")):
                 errs.append("wake_device: bad device name")
@@ -1116,7 +1118,7 @@ def validate_undo_steps(doc: Any, adapters: Optional[List[Dict[str, str]]]) -> T
         elif sid == "run_entry":
             v = st.get("value")
             if not (v is None or v == UNKNOWN or (isinstance(v, str) and RUN_VALUE_RE.fullmatch(v))):
-                errs.append("run_entry: the old logon entry is not of the form \"program.exe\" \"target\"")
+                errs.append("run_entry: the old logon entry is not of the form \"program.exe\" [\"argument\" ...]")
         else:
             errs.append("unknown step %r" % sid)
         if errs:

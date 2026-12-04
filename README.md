@@ -100,7 +100,7 @@ If a request fails with *the relay has just started*, the page waits a few secon
 - Nothing is opened to the internet: the relay listens on its Tailscale address; Remote Desktop only from Tailscale.
 - The relay can do two things: send a magic packet and say whether the PC is up. Requests are signed (the secret never
   travels), replays are refused, wakes are rate-limited (6 per 10 minutes) and logged.
-- Setup never touches passwords, accounts or BitLocker and never turns the firewall off; `undo` restores every value. Its record lives in the registry under HKLM (administrators only), and every value is checked against an allowlist before use.
+- Setup never touches passwords, accounts or BitLocker and never turns the firewall off; the firewall check flags the rules that can let Remote Desktop in (inbound, enabled, Allow rules that can reach TCP/UDP 3389, read from the active policy store), not every open port; `undo` restores every value it recorded (a step it has to skip is named in its output). Its record lives in the registry under HKLM (administrators only), and every value is checked against an allowlist before use.
 - Your Windows password is typed into the Remote Desktop app only; this tool never sees or stores it.
 
 ## Tests

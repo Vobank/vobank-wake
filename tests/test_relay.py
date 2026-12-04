@@ -266,7 +266,7 @@ class Endpoints(ServerCase):
         self.assertFalse(log.exists())   # nothing logged here: try_wake logs the failure it re-raises
 
     def test_connection_cap_closes_extra_connections(self):
-        srv = relay.make_server(self.relay, "127.0.0.1", 0, max_connections=2)
+        srv = relay.make_server(self.relay, "127.0.0.1", 0, max_connections=2, admit_wait=0.3)
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         socks = []
@@ -307,8 +307,8 @@ class Endpoints(ServerCase):
         return srv.server_address[1]
 
     def test_per_ip_cap_closes_the_fifth_connection_of_one_client(self):
-        self.assertEqual(relay.MAX_PER_IP, 4)
-        port = self.start(per_ip=2)
+        self.assertEqual((relay.MAX_PER_IP, relay.MAX_CONNECTIONS), (12, 32))
+        port = self.start(per_ip=2, admit_wait=0.3)
         held = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(2)]
         self.addCleanup(lambda: [c.close() for c in held])
         extra = socket.create_connection(("127.0.0.1", port), timeout=3)
@@ -323,6 +323,34 @@ class Endpoints(ServerCase):
                 break
         else:
             self.fail("not served after a slot freed up")
+
+    def test_eight_parallel_gets_from_one_client_all_succeed(self):
+        port = self.start()
+        out = []
+
+        def get():
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                c.sendall(b"GET /nope HTTP/1.0\r\n\r\n")
+                out.append(c.recv(20).startswith(b"HTTP/"))
+            finally:
+                c.close()
+        ts = [threading.Thread(target=get) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(out, [True] * 8)
+
+    def test_extra_connection_waits_for_a_slot(self):
+        port = self.start(per_ip=1, admit_wait=3.0)
+        first = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(first.close)
+        second = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(second.close)
+        second.sendall(b"GET /nope HTTP/1.0\r\n\r\n")
+        threading.Timer(0.3, first.close).start()   # frees the slot while the second one waits
+        self.assertTrue(second.recv(20).startswith(b"HTTP/"))
 
     def test_slow_client_is_cut_off_by_the_overall_deadline_and_blocks_nobody(self):
         import time
@@ -368,7 +396,7 @@ class Endpoints(ServerCase):
 
     def test_read_timeout_is_short(self):
         self.assertEqual(relay.REQUEST_TIMEOUT, 5)
-        self.assertEqual(relay.MAX_CONNECTIONS, 16)
+        self.assertEqual(relay.MAX_CONNECTIONS, 32)
 
 
 class BindRules(unittest.TestCase):

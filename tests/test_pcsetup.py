@@ -497,10 +497,11 @@ class FirewallTests(Base):
         self.assertEqual(P.reach(R(Program="System")), P.YES)
         self.assertEqual(P.reach(R(Program="Any", Service="TermService")), P.YES)
         self.assertEqual(P.reach(R(Program="Any", Service="dhcp")), P.NO)
-        # a port Any rule counts only when Program and Service are both Any
+        # a port Any rule reaches RDP unless a specific other program/service ties it down
         self.assertEqual(P.reach(R(LocalPort="Any")), P.YES)
-        self.assertEqual(P.reach(R(LocalPort="Any", Program="System")), P.NO)
-        self.assertEqual(P.reach(R(LocalPort="Any", Service="TermService")), P.NO)
+        self.assertEqual(P.reach(R(LocalPort="Any", Program="System")), P.YES)
+        self.assertEqual(P.reach(R(LocalPort="Any", Service="TermService")), P.YES)
+        self.assertEqual(P.reach(R(LocalPort="Any", Service="dhcp")), P.NO)
         # explicit port forms
         for spec in ("3389", "3000-4000", "80,3389,443", "3389,5000"):
             self.assertEqual(P.reach(R(LocalPort=spec)), P.YES, spec)
@@ -549,6 +550,16 @@ class FirewallTests(Base):
         self.assertLess(len(rules), len(real) // 4)   # owner-scoped and program-bound rules are not even listed
         for name in ("Windows Media Player", "Start", "Microsoft Store"):
             self.assertNotIn(name, fw["what"])
+
+    def test_service_termservice_port_any_rule_is_a_fail(self):
+        self.sys.rules = [self.rule(Name="Allow-RDP-svc", Display="Allow-RDP-svc", LocalPort="Any",
+                                    Service="TermService", Protocol="Any")]
+        fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
+        self.assertEqual(fw["status"], "FAIL")
+        self.assertIn("Allow-RDP-svc", fw["what"])
+
+    def test_firewall_query_reads_the_active_store(self):
+        self.assertEqual(P.FIREWALL_PS.count("-PolicyStore ActiveStore"), 6)
 
     def test_real_fixture_with_the_stock_rdp_rules_added(self):
         """The stock Windows 11 firewall plus the real RDP rules open on Public: exactly those are the FAIL."""
@@ -771,10 +782,24 @@ class InjectionAndUndoTrust(Base):
         self.assertEqual(self.reg.writes, [])
         self.assertTrue(self.undo_exists())
 
-    def test_planted_invalid_previous_record_is_not_merged(self):
-        self.write_undo(self.good(run_entry={"value": "powershell -c calc"}))
-        self.call("setup", "--yes")
-        self.assertNotIn("calc", self.read_undo_text())
+    def test_invalid_or_non_json_previous_record_refuses_setup_and_is_kept(self):
+        for raw in (json.dumps(self.good(run_entry={"value": 5})), "not json {", json.dumps([1])):
+            self.reg.data[self.UNDO_REG] = raw
+            before = dict(self.reg.data)
+            rc, out = self.call("setup", "--yes", "--project", self.proj)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("reg delete", out)
+            self.assertEqual(self.reg.data, before)
+            self.assertEqual(self.sys.changes, [])
+
+    def test_old_run_value_of_any_shape_is_restored_verbatim_through_the_registry(self):
+        old = r'"C:\Users\me\code.cmd" "proj"'
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = old
+        self.assertEqual(self.call("setup", "--yes", "--project", self.proj)[0], 0)
+        self.assertEqual(self.read_undo()["steps"]["run_entry"]["value"], old)
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], old)
 
 
 class UnknownValues(Base):
@@ -850,7 +875,7 @@ class ElevatedAndProject(Base):
                 '"-E" "-s" "-m" "vobank_wake" "setup" "--project" "C:\\My \'Proj\' & ^ <a> | b\\x" "--yes"')
         self.assertEqual(cmdline, want)
         self.assertNotIn("-WorkingDirectory", ps)   # an elevated cmd would ignore it
-        self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/k', '%s'"
+        self.assertEqual(ps, "Start-Process -Verb RunAs -FilePath cmd.exe -ArgumentList '/d', '/k', '%s'"
                          % want.replace("'", "''"))
         self.assertIn("O''Brien", ps)
         self.assertIn("''Proj''", ps)

@@ -44,14 +44,14 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      (HKCU Run "vobank-wake-open" → `devenv.exe "<solution or folder>"`, found via vswhere; or VS Code `code <folder>`).
      `--dry-run` prints every command without running it. Each step is idempotent.
    - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
-     firewall cannot be read. undo restores what the record holds, validated step by step (an unknown or unsupported
+     firewall cannot be read. undo restores every value the record holds (skipped or unknown ones are named in its output), validated step by step (an unknown or unsupported
      value, or a stale step such as a renamed adapter, is skipped with a warning, the rest is restored, exit code 1),
      removes our rule and Run entry, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads HKLM only.
    - The elevated command printed for non-admin runs changes folder itself (an elevated cmd starts in System32):
      `cd /d "<root>" && "<python>" "-E" ... ` with every argument double-quoted; a path with `"` or `%` is refused.
    - The firewall audit counts only rules that can reach Remote Desktop: inbound, enabled, Allow, not owner-scoped
-     (Owner SID) and not package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 (or Any
-     when Program and Service are Any). A rule on the Tailscale adapter is fine; a rule whose filters are missing is
+     (Owner SID) and not package rules, Program Any/System/svchost, Service Any/TermService, LocalPort naming 3389 or Any (a rule tied to a specific other program or service is not counted); read from the
+     ActiveStore (also GPO/MDM rules). It flags rules that can let Remote Desktop in, not every open port. A rule on the Tailscale adapter is fine; a rule whose filters are missing is
      "unknown" (warn). Only a rule that certainly reaches 3389 from outside Tailscale is a FAIL.
    - All system commands go through one runner (`_run(argv)`), so tests replace it with a fake and assert the argv.
 3. `vobank_wake/relay.py` — the always-on helper (Linux, Termux, macOS, Windows; stdlib only):
@@ -62,7 +62,7 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      loopback is accepted; 0.0.0.0, LAN addresses and names are refused). The address comes from `tailscale ip -4`, else
      from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI), accepted only when a TCP connect to
      100.100.100.100:53 succeeds within 1 s (a carrier CGNAT address is also in 100.64/10). IPv6 `--bind` is refused.
-     At most 16 connections, 4 per client address, each with a 10 s overall deadline (slowloris). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
+     At most 32 connections, 12 per client address (an extra one waits up to 2 s for a slot, then is closed), each with a 10 s overall deadline (slowloris). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
      `ms-rd:`/`rdp://full%20address=s:<pc>` link), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
      PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
      `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
