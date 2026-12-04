@@ -623,3 +623,22 @@ class MainCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round7(unittest.TestCase):
+    """Review round 7: one address cannot fill the shared waiting queue; ports outside 1-65535 are refused."""
+
+    def test_waiting_is_capped_per_address(self):
+        from vobank_wake import relay as R
+        self.assertLessEqual(R.MAX_WAITING_PER_IP, R.MAX_WAITING // 4)
+        with open(R.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("self._wait_ip.get(ip, 0) >= MAX_WAITING_PER_IP", src)
+
+    def test_port_range(self):
+        import argparse
+        from vobank_wake import relay as R
+        self.assertEqual(R._port("8765"), 8765)
+        for bad in ("0", "70000", "x"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                R._port(bad)

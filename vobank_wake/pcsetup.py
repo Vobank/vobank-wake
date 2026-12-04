@@ -514,7 +514,7 @@ def _firewall_check(elev: str) -> Dict[str, Any]:
     if bad or mine_open:
         return _chk("firewall", "FAIL", "rule(s) let RDP (3389) in on the Public profile from anywhere: "
                     + ", ".join(_rule_label(r) for r in bad + mine_open),
-                    "setup removes the Public profile from stock Remote Desktop rules and recreates ours (%s); "
+                    "setup turns the stock Remote Desktop rules off and recreates ours (%s); "
                     "disable any other listed rule yourself" % elev)
     if not ours:
         return _chk("firewall", "warn", 'rule "%s" not present' % RULE_DISPLAY, "setup adds it (%s)" % elev)
@@ -913,8 +913,8 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
 
 
 def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) -> List[Dict[str, Any]]:
-    """Firewall steps: our Tailscale-only rule (bound to the Tailscale adapter) and the stock RDP rules' Public
-    profile. Fails closed: an unreadable firewall stops setup (strict) instead of being treated as empty."""
+    """Firewall steps: our Tailscale-only rule (bound to the Tailscale adapter) and the enabled stock RDP
+    rules turned off. Fails closed: an unreadable firewall stops setup (strict) instead of being treated as empty."""
     rules, profiles, fwhy = read_firewall_full()
     if rules is None:
         msg = "could not read the firewall rules (%s)" % fwhy
@@ -1478,8 +1478,7 @@ def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None) \
         rops, rwarns = _run_entry_undo(st["run_entry"].get("value"), st["run_entry"].get("wrote"))
         ops += rops
         warns += rwarns
-    else:
-        ops.append(("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, None)))
+    # no run_entry step: this record never wrote the sign-in entry, so it is not touched (another record may own it)
     return ops, warns
 
 

@@ -1364,3 +1364,10 @@ class ControlBytes(unittest.TestCase):
                 data = f.read()
             m = bad.search(data)
             self.assertIsNone(m, "%s has control byte %r at %d" % (p, m.group() if m else b"", m.start() if m else 0))
+
+
+class Round7Undo(unittest.TestCase):
+    def test_full_undo_without_run_entry_leaves_the_sign_in_entry_alone(self):
+        ops, _ = P.build_undo_ops({"steps": {"fast_startup": {"HiberbootEnabled": 1}}}) if P.build_undo_ops.__code__.co_argcount == 1 \
+            else P.build_undo_ops({"steps": {"fast_startup": {"HiberbootEnabled": 1}}}, None)
+        self.assertFalse(any("logon" in str(o[0]).lower() or P.RUN_VALUE in str(o) for o in ops))

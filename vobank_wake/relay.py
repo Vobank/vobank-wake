@@ -59,6 +59,18 @@ MAX_CONNECTIONS = 32    # simultaneous connections; further ones wait ADMIT_WAIT
 MAX_PER_IP = 12         # simultaneous connections from one client address (a browser opens several)
 ADMIT_WAIT = 2.0        # seconds an extra connection waits for a free slot
 MAX_WAITING = 64        # connections waiting for a slot at once; more are closed at once
+MAX_WAITING_PER_IP = 4  # of those, from one client address
+
+
+def _port(text: str) -> int:
+    """argparse type: a TCP port 1-65535."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a number: %r" % text)
+    if not 1 <= n <= 65535:
+        raise argparse.ArgumentTypeError("port must be 1-65535, got %d" % n)
+    return n
 CONNECTION_DEADLINE = 10.0   # seconds a connection may live in total (not per read): a slow client is cut off
 TAILSCALE_DNS = ("100.100.100.100", 53)   # answers only inside the tailnet
 PROBE_TIMEOUT = 1.0
@@ -403,6 +415,7 @@ class BoundedServer(ThreadingHTTPServer):
         self._total = 0
         self._waiting = 0
         self._per_ip: Dict[str, int] = {}
+        self._wait_ip: Dict[str, int] = {}
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         if isinstance(sys.exc_info()[1], OSError):
@@ -412,14 +425,21 @@ class BoundedServer(ThreadingHTTPServer):
     def _admit(self, ip: str) -> bool:
         """Wait up to ``admit_wait`` seconds for a free slot (total and for this address); False when none came."""
         with self._cond:
-            if self._waiting >= MAX_WAITING:
+            # waiting is limited per address too: one peer holding its slots cannot fill the queue and shut others out
+            if self._waiting >= MAX_WAITING or self._wait_ip.get(ip, 0) >= MAX_WAITING_PER_IP:
                 return False
             self._waiting += 1
+            self._wait_ip[ip] = self._wait_ip.get(ip, 0) + 1
             try:
                 ok = self._cond.wait_for(lambda: self._total < self._max and self._per_ip.get(ip, 0) < self._per_ip_max,
                                          self._admit_wait)
             finally:
                 self._waiting -= 1
+                w = self._wait_ip.get(ip, 0) - 1
+                if w > 0:
+                    self._wait_ip[ip] = w
+                else:
+                    self._wait_ip.pop(ip, None)
             if ok:
                 self._total += 1
                 self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
@@ -650,12 +670,12 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--pc-host", help="PC's Tailscale name or IP (for the status check and the Connect button)")
     p.add_argument("--broadcast", help="broadcast address (default 255.255.255.255)")
     p.add_argument("--host", help="address the phone uses to reach this relay (default: this Tailscale IP)")
-    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--port", type=_port, default=DEFAULT_PORT)
     p.add_argument("--force", action="store_true", help="create a new secret even if a config exists")
     p.add_argument("--config", help=argparse.SUPPRESS)
     p = sub.add_parser("serve", help="run the relay")
     p.add_argument("--bind", help="address to listen on (default: the Tailscale IPv4)")
-    p.add_argument("--port", type=int, help=f"port (default: config value or {DEFAULT_PORT})")
+    p.add_argument("--port", type=_port, help=f"port (default: config value or {DEFAULT_PORT})")
     p.add_argument("--lan", action="store_true", help="allow listening on all interfaces / a LAN address (less safe)")
     p.add_argument("--config", help=argparse.SUPPRESS)
     p = sub.add_parser("status", help="show the config path, PC, bind and the pairing link again")
