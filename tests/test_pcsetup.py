@@ -102,7 +102,7 @@ class FakeSystem:
             for r in self.rules:
                 if r["Name"] == name:
                     if "-Enabled False" in script:
-                        r["Name"] = "disabled-" + name
+                        self.rules = [x for x in self.rules if x is not r]
                     elif "-Profile" in script:
                         r["Profile"] = script.split("-Profile ")[1].split(" ")[0]
         return 0, "", ""
@@ -1084,13 +1084,112 @@ class Round4(Base):
         self.assertIn("devenv.exe", self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)])
         self.assertEqual([w for w in self.reg.writes if w[1] == "HKLM"], [])
         self.assertEqual(self.sys.changes, [])
-        rec = json.loads(self.reg.data[("HKCU", P.UNDO_KEY, P.UNDO_VALUE)])
-        self.assertEqual(rec["steps"], {"run_entry": {"value": None}})
+        self.assertNotIn(("HKCU", P.UNDO_KEY, P.UNDO_VALUE), self.reg.data)
+        rec = json.loads(self.reg.data[("HKCU", P.UNDO_KEY, P.LOGON_UNDO_VALUE)])
+        self.assertEqual(rec, {"run_entry": {"value": None}})
         rc, out = self.call("undo", "--logon-only")
         self.assertEqual(rc, 0, out)
         self.assertNotIn(("HKCU", P.RUN_KEY, P.RUN_VALUE), self.reg.data)
         self.assertEqual(self.sys.changes, [])
         self.assertEqual(self.call("setup", "--logon-only", "--yes")[0], 1)   # needs --project
+
+    LOGON_REC = ("HKCU", P.UNDO_KEY, P.LOGON_UNDO_VALUE)
+
+    def test_logon_undo_refuses_a_planted_full_record(self):
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = OLD_RUN
+        planted = {"run_entry": {"value": None}, "rdp": {"fDenyTSConnections": 1, "UserAuthentication": 1},
+                   "fast_startup": {"HiberbootEnabled": 1}, "wake_magic": {"adapters": {"Ethernet 2": "Disabled"}},
+                   "wake_device": {"devices": {DESC: False}}}
+        for doc in (planted, {"version": 1, "steps": planted}, {"rdp": {"fDenyTSConnections": 1}}):
+            self.reg.data[self.LOGON_REC] = json.dumps(doc)
+            self.reg.writes.clear()
+            rc, out = self.call("undo", "--logon-only")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("refusing", out)
+            self.assertEqual(self.reg.writes, [])
+            self.assertEqual(self.sys.changes, [])
+            self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], OLD_RUN)
+
+    def test_logon_undo_restores_only_the_run_entry_even_when_elevated(self):
+        self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)] = '"C:\\new\\a.exe" "x"'
+        self.reg.data[self.LOGON_REC] = json.dumps({"run_entry": {"value": OLD_RUN}})
+        self.write_undo({"version": 1, "steps": {"fast_startup": {"HiberbootEnabled": 0}}})   # HKLM record: never read
+        self.assertTrue(self.admin)
+        rc, out = self.call("undo", "--logon-only")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.reg.data[("HKCU", P.RUN_KEY, P.RUN_VALUE)], OLD_RUN)
+        self.assertEqual([w for w in self.reg.writes if w[1] == "HKLM"], [])
+        self.assertEqual(self.sys.changes, [])
+        self.assertIn(self.UNDO_REG, self.reg.data)
+        self.assertNotIn(self.LOGON_REC, self.reg.data)
+
+    def test_full_undo_never_reads_hkcu(self):
+        self.reg.data[self.LOGON_REC] = json.dumps({"run_entry": {"value": OLD_RUN}})
+        self.reg.data[("HKCU", P.UNDO_KEY, P.UNDO_VALUE)] = json.dumps(
+            {"version": 1, "steps": {"fast_startup": {"HiberbootEnabled": 0}}})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to undo", out)
+        self.assertEqual(self.reg.writes, [])
+
+    def test_logon_undo_ops_are_only_hkcu_run(self):
+        ops, _ = P.build_logon_undo_ops({"run_entry": {"value": OLD_RUN}})
+        self.assertEqual(len(ops), 1)
+        self.assertIn("HKCU", P._describe(ops[0][1]))
+        self.assertIn(P.RUN_VALUE, P._describe(ops[0][1]))
+        self.assertNotEqual(P.validate_logon_undo({"run_entry": {"value": "powershell -c calc"}}), [])
+
+    def test_stale_adapter_guard_with_unreadable_adapter_list(self):
+        self.write_undo({"version": 1, "steps": {"wake_magic": {"adapters": {"Ethernet 2": "Disabled"}},
+                                                 "fast_startup": {"HiberbootEnabled": 1}}})
+        with mock.patch.object(P, "read_adapters", lambda: ([], "boom")):
+            rc, out = self.call("undo")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("skipped step wake_magic", out)
+        self.assertIn("boom", out)
+        self.assertFalse([c for c in self.sys.changes if "Set-NetAdapterPowerManagement" in c[-1]])
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)
+
+    def test_stale_adapter_guard_with_unreadable_adapter_list_devices(self):
+        self.write_undo({"version": 1, "steps": {"wake_device": {"devices": {DESC: False}},
+                                                 "fast_startup": {"HiberbootEnabled": 1}}})
+        with mock.patch.object(P, "read_adapters", lambda: ([], "boom")):
+            rc, out = self.call("undo")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("skipped step wake_device", out)
+        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg"])
+
+    def test_stale_adapter_name_is_skipped_with_warning(self):
+        self.write_undo({"version": 1, "steps": {"wake_magic": {"adapters": {"Gone 9": "Disabled"}},
+                                                 "wake_device": {"devices": {"Gone card": False}},
+                                                 "fast_startup": {"HiberbootEnabled": 1}}})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("skipped step wake_magic", out)
+        self.assertIn("skipped step wake_device", out)
+        self.assertFalse([c for c in self.sys.changes if c[0] == "powercfg" or "PowerManagement" in c[-1]])
+        self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 1)
+
+    def test_rdp_refused_when_a_group_policy_rule_still_reaches_3389(self):
+        self.rules_after = None
+        reads = []
+        orig = self.sys.__call__
+
+        def fake(argv):
+            if "Get-NetFirewallPortFilter" in argv[-1]:
+                reads.append(1)
+                if len(reads) >= 2:
+                    self.sys.rules = self.sys.rules + [{
+                        "Name": "RemoteDesktop-UserMode-In-TCP", "Display": "GP copy", "Profile": "Public",
+                        "Protocol": "TCP", "LocalPort": "3389", "Remote": "Any", "Program": "Any",
+                        "Service": "Any", "Interface": "Any"}]
+            return orig(argv)
+        with mock.patch.object(P, "_run", fake):
+            rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still let port 3389 in", out)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # RDP not turned on
+        self.assertEqual(self.reg.data[("HKLM", P.RDP_TCP_KEY, "UserAuthentication")], 0)
 
     def test_launchers_export_the_user(self):
         root = os.path.join(os.path.dirname(__file__), "..", "launcher")
@@ -1117,3 +1216,19 @@ class RealAdminFirewall(unittest.TestCase):
         bad = dict(rules[0], Name="x", Display="Allow RDP", Protocol="TCP", LocalPort="3389", Program="Any", Service="Any",
                    Remote="Any", LocalAddress="Any", Owner="", Package="", Interface="Any", Profile="Any")
         self.assertEqual(P.reach(bad), "yes")
+
+
+class ControlBytes(unittest.TestCase):
+    def test_docs_have_no_control_bytes(self):
+        import glob
+        import re
+        root = os.path.join(os.path.dirname(__file__), "..")
+        files = glob.glob(os.path.join(root, "README*.md")) + glob.glob(os.path.join(root, "docs", "*.md")) \
+            + [os.path.join(root, "CHANGELOG.md")]
+        self.assertTrue(files)
+        bad = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+        for p in files:
+            with open(p, "rb") as f:
+                data = f.read()
+            m = bad.search(data)
+            self.assertIsNone(m, "%s has control byte %r at %d" % (p, m.group() if m else b"", m.start() if m else 0))

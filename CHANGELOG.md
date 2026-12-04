@@ -47,5 +47,6 @@ First version.
   recorded as unknown and left alone instead of making setup refuse.
 - Setup prints which account gets the sign-in entry and skips it when the elevated account differs from the one in
   `VOBANK_WAKE_USER` (set by the launchers); `setup --project P --logon-only` / `undo --logon-only` need no
-  administrator and keep their undo record in HKCU.
+  administrator and keep a separate minimal record (only the old Run value) in HKCU `logon-undo`; setup re-reads
+  the firewall before turning RDP on and refuses while a rule can still let 3389 in from outside Tailscale.
 - Docs: relay on Termux and on Linux (systemd --user), `docs/routers.md`.

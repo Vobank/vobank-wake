@@ -50,6 +50,7 @@ RDP_TCP_KEY = TS_KEY + r"\WinStations\RDP-Tcp"
 NT_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 UNDO_KEY = r"SOFTWARE\Vobank\vobank-wake"   # HKLM: only administrators can create or write here
 UNDO_VALUE = "undo"
+LOGON_UNDO_VALUE = "logon-undo"   # HKCU, user-writable: ONLY {"run_entry": {"value": old}}, nothing else
 
 BIOS_STEPS = [
     "Enable 'Wake on LAN' / 'Power On By PCI-E' (name varies by board) in the BIOS/UEFI.",
@@ -1029,6 +1030,98 @@ def resolve_project(project: str) -> str:
     return full
 
 
+def _logon_where() -> str:
+    return "HKCU\\%s value %s" % (UNDO_KEY, LOGON_UNDO_VALUE)
+
+
+def validate_logon_undo(doc: Any) -> List[str]:
+    """The HKCU record is writable by the user, so it is accepted only in the minimal form
+    ``{"run_entry": {"value": <old Run value>}}``: any other key is refused."""
+    if not isinstance(doc, dict) or set(doc) != {"run_entry"}:
+        return ["the record must hold only a run_entry (found: %s)"
+                % (", ".join(sorted(map(str, doc))) if isinstance(doc, dict) else "not an object")]
+    st = doc["run_entry"]
+    if not isinstance(st, dict) or set(st) != {"value"}:
+        return ["run_entry must hold only a value"]
+    v = st["value"]
+    if not (v is None or v == UNKNOWN or (isinstance(v, str) and RUN_VALUE_RE.fullmatch(v))):
+        return ["run_entry: the old logon entry is not of the form \"program.exe\" [\"argument\" ...]"]
+    return []
+
+
+def build_logon_undo_ops(doc: Dict[str, Any]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """Inverse operations for a VALIDATED logon-only record: the HKCU Run entry of this tool and nothing else."""
+    old = doc["run_entry"]["value"]
+    if old == UNKNOWN:
+        return [], ["skipped the logon entry: its old value was unknown (setup did not change it)"]
+    return [("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, old))], []
+
+
+def save_logon_undo(old: Any) -> None:
+    """Write the minimal HKCU record before the Run entry is changed. An existing valid record keeps the first
+    known old value; an invalid one is never overwritten (SetupError)."""
+    raw = REG.get("HKCU", UNDO_KEY, LOGON_UNDO_VALUE)
+    if raw is not None:
+        try:
+            prev = json.loads(raw) if isinstance(raw, str) else None
+        except ValueError:
+            prev = None
+        if validate_logon_undo(prev):
+            raise SetupError("the existing record at %s is invalid, so setup will not overwrite it; remove it "
+                             "deliberately with: reg delete \"HKCU\\%s\" /v %s"
+                             % (_logon_where(), UNDO_KEY, LOGON_UNDO_VALUE))
+        if prev["run_entry"]["value"] != UNKNOWN:
+            return
+    REG.set("HKCU", UNDO_KEY, LOGON_UNDO_VALUE, json.dumps({"run_entry": {"value": old}}))
+
+
+def undo_logon_only(dry_run: bool) -> int:
+    """``undo --logon-only``: reads ONLY the HKCU logon-undo value and touches ONLY the HKCU Run entry."""
+    where = _logon_where()
+    try:
+        raw = REG.get("HKCU", UNDO_KEY, LOGON_UNDO_VALUE)
+    except OSError as e:
+        print("cannot read %s: %s" % (where, e))
+        return 1
+    if raw is None:
+        print("nothing to undo: there is no record at %s." % where)
+        return 0
+    try:
+        doc = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError as e:
+        print("cannot read the record at %s: %s" % (where, e))
+        return 1
+    errs = validate_logon_undo(doc)
+    if errs:
+        print("refusing to undo: the record at %s is not one this tool wrote (nothing was changed):" % where)
+        for e in errs:
+            print("  - " + e)
+        return 1
+    ops, warns = build_logon_undo_ops(doc)
+    for w in warns:
+        print("warn: " + w)
+    for title, op in ops:
+        print("* " + title)
+        print("    " + _describe(op))
+        if not dry_run:
+            err = _exec(op)
+            if err:
+                print("  FAIL: " + err)
+                print("the step failed; the record is kept so you can retry.")
+                return 1
+    if dry_run:
+        print("dry run: nothing was changed.")
+        return 0
+    try:
+        REG.set("HKCU", UNDO_KEY, "logon-undo-done-" + time.strftime("%Y%m%d-%H%M%S"), raw)
+        REG.delete("HKCU", UNDO_KEY, LOGON_UNDO_VALUE)
+    except OSError as e:
+        print("restored, but the record could not be moved aside: %s" % e)
+        return 1
+    print("undone.")
+    return 0
+
+
 def _setup_logon_only(a: argparse.Namespace) -> int:
     """``setup --logon-only --project P``: only the sign-in entry of the CURRENT account (HKCU Run, no administrator
     needed); its undo record goes to the user's own HKCU key SOFTWARE/Vobank/vobank-wake."""
@@ -1050,14 +1143,14 @@ def _setup_logon_only(a: argparse.Namespace) -> int:
         return 0
     if not a.yes:
         try:
-            ans = input("Apply this change? The old value is saved to %s [y/N] " % _undo_where("HKCU"))
+            ans = input("Apply this change? The old value is saved to %s [y/N] " % _logon_where())
         except EOFError:
             ans = ""
         if ans.strip().lower() not in ("y", "yes"):
             print("cancelled, nothing changed.")
             return 1
     try:
-        save_undo(steps, "HKCU")
+        save_logon_undo(todo[0]["old"]["value"])
     except (OSError, ValueError, SetupError) as e:
         print("error: cannot save the undo record, so nothing was changed: %s" % e)
         return 1
@@ -1068,6 +1161,22 @@ def _setup_logon_only(a: argparse.Namespace) -> int:
     print("done  %s" % todo[0]["title"])
     print("undo with: python -m vobank_wake undo --logon-only")
     return 0
+
+
+def _firewall_still_open() -> Optional[str]:
+    """Re-read the firewall (ActiveStore, so Group Policy copies count) after the local edits: a reason string when
+    any rule can still let 3389 in from outside Tailscale (or the firewall cannot be read), else None."""
+    rules, why = read_firewall()
+    if rules is None:
+        return "could not re-read the firewall (%s), Remote Desktop is not turned on" % why
+    bad = [r for r in rules if r.get("Name") != RULE_NAME and r.get("Reach") == YES
+           and not is_tailscale_only(r.get("Remote", "")) and not has_tailscale_interface(r)
+           and (not r.get("Name", "").startswith("RemoteDesktop-") or _has_public(r.get("Profile", "")))]
+    if bad:
+        return ("after the firewall changes, rule(s) can still let port 3389 in from outside Tailscale (a rule from "
+                "Group Policy must be changed in the policy): " + "; ".join(_rule_label(r) for r in bad)
+                + "; Remote Desktop is not turned on")
+    return None
 
 
 def cmd_setup(argv: List[str]) -> int:
@@ -1140,6 +1249,12 @@ def cmd_setup(argv: List[str]) -> int:
             failed += 1
             print("SKIP  %s: a firewall step failed, Remote Desktop is not turned on without it" % s["title"])
             continue
+        if s["id"] == "rdp":
+            why = _firewall_still_open()
+            if why:
+                failed += 1
+                print("SKIP  %s: %s" % (s["title"], why))
+                continue
         for op in s["ops"]:
             err = _exec(op)
             if err:
@@ -1242,7 +1357,7 @@ def validate_undo_steps(doc: Any, adapters: Optional[List[Dict[str, str]]]) -> T
     return [], per
 
 
-def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None, logon_only: bool = False) \
+def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None) \
         -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
     """Inverse operations (title, op) and warnings for a VALIDATED undo record.
 
@@ -1276,13 +1391,12 @@ def build_undo_ops(doc: Dict[str, Any], skipped: Optional[Set[str]] = None, logo
                 warns.append("skipped %s: its value was unknown (setup did not change it)" % key)
             else:
                 ops.append((title, _reg_op("HKLM", path, key, r[key])))
-    if not logon_only:
-        ops.append(("remove our firewall rule", _cmd_op(_ps(
-            "Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME)))))
-        for rn, r in st.get("fw_stock", {}).get("rules", {}).items():
-            ops.append(("restore firewall rule %s" % rn, _cmd_op(_ps(
-                "Set-NetFirewallRule -Name %s -Profile %s -Enabled %s"
-                % (_q(rn), r["profile"], "True" if r["enabled"] else "False")))))
+    ops.append(("remove our firewall rule", _cmd_op(_ps(
+        "Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME)))))
+    for rn, r in st.get("fw_stock", {}).get("rules", {}).items():
+        ops.append(("restore firewall rule %s" % rn, _cmd_op(_ps(
+            "Set-NetFirewallRule -Name %s -Profile %s -Enabled %s"
+            % (_q(rn), r["profile"], "True" if r["enabled"] else "False")))))
     old_run = st.get("run_entry", {}).get("value") if "run_entry" in st else None
     if "run_entry" in (skipped or ()):
         pass   # an invalid record of the old logon entry: leave the entry as it is
@@ -1303,10 +1417,12 @@ def cmd_undo(argv: List[str]) -> int:
     if not _is_windows():
         print("undo is Windows-only.")
         return 2
-    hive = "HKCU" if a.logon_only else "HKLM"
-    if not a.dry_run and not a.logon_only and not _is_admin():
+    if a.logon_only:
+        return undo_logon_only(a.dry_run)
+    if not a.dry_run and not _is_admin():
         _print_elevated(["undo"], "undo")
         return 2
+    hive = "HKLM"
     where = _undo_where(hive)
     try:
         raw = read_undo_record(hive)
@@ -1321,12 +1437,15 @@ def cmd_undo(argv: List[str]) -> int:
     except ValueError as e:
         print("cannot read the record at %s: %s" % (where, e))
         return 1
-    adapters, awhy = ([], None) if a.logon_only else read_adapters()
+    adapters, awhy = read_adapters()
     top, per = validate_undo_steps(doc, adapters or None)
-    if not top and not adapters and not a.logon_only:   # adapter names cannot be checked: steps that need them are skipped
+    if not top and not adapters:   # adapter names cannot be checked: steps that need them are skipped
         for sid, st in doc["steps"].items():
-            if isinstance(st, dict) and ((sid == "wake_magic" and st.get("value") in ("Enabled", "Disabled"))
-                                         or (sid == "wake_device" and st.get("armed") is False)):
+            if not isinstance(st, dict):
+                continue
+            ad, dv = st.get("adapters"), st.get("devices")
+            if (sid == "wake_magic" and isinstance(ad, dict) and any(v in ("Enabled", "Disabled") for v in ad.values())) \
+                    or (sid == "wake_device" and isinstance(dv, dict) and any(v is False for v in dv.values())):
                 per.setdefault(sid, []).append("cannot check the network adapter names (%s)"
                                                % (awhy or "no adapters"))
     if top or (doc["steps"] and len(per) == len(doc["steps"])):
@@ -1338,7 +1457,7 @@ def cmd_undo(argv: List[str]) -> int:
     for sid in skipped:
         print("warn: skipped step %s, left as it is: %s" % (sid, "; ".join(per[sid])))
     good = {"version": 1, "steps": {k: v for k, v in doc["steps"].items() if k not in per}}
-    ops, uwarns = build_undo_ops(good, set(skipped), a.logon_only)
+    ops, uwarns = build_undo_ops(good, set(skipped))
     for w in uwarns:
         print("warn: " + w)
     failed = 0

@@ -46,7 +46,14 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
    - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
      firewall cannot be read. undo restores every value the record holds (skipped or unknown ones are named in its output), validated step by step (an unknown or unsupported
      value, or a stale step such as a renamed adapter, is skipped with a warning, the rest is restored, exit code 1),
-     removes our rule and Run entry, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads HKLM only.
+     removes our rule and Run entry, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads the HKLM record only and writes nothing.
+   - `setup --logon-only` / `undo --logon-only` (no administrator) use a SEPARATE minimal record, because HKCU is
+     writable by the user: `HKCU\Software\Vobank\vobank-wake` value `logon-undo` holding only
+     `{"run_entry": {"value": <old Run value>}}`. `undo --logon-only` reads only that value, refuses any other key
+     (nothing changed), validates the old value against the Run allowlist and its operations can touch only the HKCU
+     Run entry `vobank-wake-open`; it never reads the HKLM record, and the full `undo` never reads HKCU.
+   - Before turning RDP on, setup re-reads the firewall (ActiveStore, so Group Policy copies count) and refuses the RDP
+     step if any rule can still let 3389 in from outside Tailscale.
    - The elevated command printed for non-admin runs changes folder itself (an elevated cmd starts in System32):
      `cd /d "<root>" && "<python>" "-E" ... ` with every argument double-quoted; a path with `"` or `%` is refused.
    - The firewall audit counts only rules that can reach Remote Desktop: inbound, enabled, Allow, not owner-scoped
