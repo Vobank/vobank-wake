@@ -471,9 +471,11 @@ def make_handler(relay: Relay):
             body_sha = (self.headers.get("X-AR-Body", "") or "").lower()
             if not re.fullmatch(r"[0-9a-f]{64}", body_sha):
                 body_sha = ""
+            # read the (small, length-checked) body before any refusal: closing a socket with unread data makes
+            # Windows send a reset, which the client sees as a network error instead of our answer
+            body = self.rfile.read(length) if length else b""
             if not self._authorized(body_sha):
                 return
-            body = self.rfile.read(length) if length else b""
             if len(body) != length or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), body_sha):
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "body does not match X-AR-Body"})
             try:

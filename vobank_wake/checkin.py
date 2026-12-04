@@ -1059,9 +1059,12 @@ def cmd_test(argv: List[str]) -> int:
     # not hold the PC awake for a press nobody made
     fresh = load_config()
     if fresh is not None:
-        fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
         if fresh.get("baseline_source") == "pc":
-            fresh["baseline_time"] += 60   # the first good poll re-bases a PC baseline minus 60 s: keep it past the word
+            # a PC-clock baseline is re-based by the first good poll (offset added there, minus 60 s): stay on the PC
+            # clock here and keep 60 s of margin, so the test's own word stays below the floor
+            fresh["baseline_time"] = int(_now()) + 61
+        else:
+            fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
         save_config(fresh)
     print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
           file=sys.stderr)
