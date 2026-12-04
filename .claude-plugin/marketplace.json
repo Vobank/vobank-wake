@@ -1,0 +1,24 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "vobank-wake",
+  "description": "Vobank's Claude Code plugin for turning your PC on from anywhere and working on it remotely, safely.",
+  "owner": {
+    "name": "Vobank",
+    "url": "https://github.com/Vobank"
+  },
+  "plugins": [
+    {
+      "name": "wake",
+      "source": "./",
+      "description": "Turn your PC on from anywhere (Wake-on-LAN via your router or an always-on relay), sign in over Remote Desktop through Tailscale and find Visual Studio open with your project.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Vobank"
+      },
+      "license": "MIT",
+      "category": "productivity",
+      "homepage": "https://github.com/Vobank/vobank-wake",
+      "keywords": ["wake-on-lan", "remote-desktop", "tailscale", "windows"]
+    }
+  ]
+}

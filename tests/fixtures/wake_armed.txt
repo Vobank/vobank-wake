@@ -1,0 +1,3 @@
+HID-compliant mouse
+HID Keyboard Device (004)
+Intel(R) Ethernet Controller (3) I225-V #2

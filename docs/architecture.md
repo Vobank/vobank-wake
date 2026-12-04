@@ -1,0 +1,81 @@
+# vobank-wake — architecture
+
+**Goal (the user's words, 04.12):** the PC is off and you are away. You press a button, the PC turns on, you type your
+Windows password, Visual Studio opens with the project and you go on working. A separate program of the Vobank
+family, which the autopilot phone app (autopilot-remote) can use as an optional extra.
+
+## Facts that shape it
+- A powered-off PC wakes only on a Wake-on-LAN *magic packet* that arrives **inside the home network** (a UDP
+  broadcast with the MAC address repeated 16 times). Routers do not forward broadcasts from the internet. So something
+  at home that is always on must send it: the router itself (many have a WOL button in their app or web UI) or a small
+  always-on device (an old Android phone with Termux, a Raspberry Pi, a NAS, a TV box) running our **relay**.
+- WOL from full shutdown (S5) needs: the NIC set to wake on magic packet, "Wake on LAN"/"Power on by PCI-E" enabled
+  and ErP disabled in the BIOS, and Windows *fast startup* off (with it, many boards keep the NIC unarmed after a
+  shutdown). It works reliably over Ethernet, rarely over Wi-Fi.
+- Remote work: Windows' own Remote Desktop (RDP, Windows Pro) through **Tailscale** (a free private network between the
+  user's devices; its sign-in can require a security key). RDP is **never** exposed to the internet: the firewall
+  allows TCP 3389 only from the Tailscale range 100.64.0.0/10. The Windows password is typed into the RDP client
+  ("Windows App" on Android/iOS/macOS, mstsc on Windows); we never see or store it.
+- After sign-in, a logon entry opens Visual Studio with the project (and the autopilot phone server already has
+  `--autostart on`).
+
+## Parts
+```
+phone / laptop ── Tailscale ──► relay (always-on device at home) ── magic packet (LAN broadcast) ──► PC
+      │                              ▲  GET /status: is the PC up? (TCP connect to PC:3389)          │
+      └──────────── RDP over Tailscale (password typed by the user) ─────────────────────────────────┘
+```
+1. `vobank_wake/magic.py` — build and send a magic packet (UDP, broadcast 255.255.255.255 and/or a subnet broadcast,
+   ports 9 and 7); MAC parsing (`aa:bb:..`, `aa-bb-..`, `aabb...`), validation. Pure stdlib.
+2. `vobank_wake/pcsetup.py` (Windows) — `doctor` (read-only), `setup` and `undo`:
+   - doctor checks and explains, each with a one-line fix: the wired NIC and its MAC/IP; NIC "Wake on Magic Packet" and
+     power management "allow this device to wake the computer" (`powercfg /devicequery wake_armed`); fast startup
+     (`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\HiberbootEnabled`); RDP on (`fDenyTSConnections`)
+     with NLA (`...\WinStations\RDP-Tcp\UserAuthentication=1`); firewall: no rule lets 3389 in from anywhere but
+     100.64.0.0/10 (and the stock "Remote Desktop" group rules are off for Public); Tailscale installed and up
+     (`tailscale ip -4`); the logon entry for Visual Studio; BIOS items it cannot read are listed as manual steps.
+   - setup (needs an elevated prompt; refuses otherwise with the exact command to run): saves every value it changes to
+     `%LOCALAPPDATA%\vobank-wake\undo.json` BEFORE changing it, then enables wake on the wired NIC, turns fast startup
+     off, turns RDP on with NLA, adds the firewall rule "vobank-wake RDP via Tailscale" (TCP 3389, remote
+     100.64.0.0/10, profiles any) and disables the stock RDP rules' Public profile, writes the logon entry
+     (HKCU Run "vobank-wake-open" → `devenv.exe "<solution or folder>"`, found via vswhere; or VS Code `code <folder>`).
+     `--dry-run` prints every command without running it. Each step is idempotent.
+   - undo restores exactly what undo.json recorded and removes our rule and Run entry.
+   - All system commands go through one runner (`_run(argv)`), so tests replace it with a fake and assert the argv.
+3. `vobank_wake/relay.py` — the always-on helper (Linux, Termux, macOS, Windows; stdlib only):
+   - `relay init --mac <PC MAC> [--pc-host <tailscale name or IP>] [--broadcast <addr>]` writes the config
+     `~/.config/vobank-wake/relay.json` (0600) with a fresh 32-byte secret, prints a pairing link + QR (text QR, as
+     autopilot-remote does) for the phone.
+   - `relay serve [--bind <addr>] [--port 8765]`: binds to the Tailscale address by default (refuses 0.0.0.0 unless
+     `--lan` is given explicitly). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
+     `ms-rd:`/`rdp://full%20address=s:<pc>` link), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
+     PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
+     `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
+     over timestamp, nonce, method, path, body hash; nonces remembered 10 min; clock skew ±120 s) — reuse its `sign.js`
+     and the server-side check algorithm (copy, credited). Log of wakes (time, client address) in
+     `~/.local/state/vobank-wake/wake.log`. Never runs commands from requests; no shell.
+   - The web page is in 12 languages (en ru de es fr ja ko pl pt-BR tr uk zh-CN), dark/light like autopilot-remote.
+4. `vobank_wake/__main__.py` — CLI: `python -m vobank_wake {doctor,setup,undo,wake,relay}`; `wake --mac … [--broadcast
+   …]` sends a packet from any machine on the LAN (and is what router-less users can run from an always-on PC).
+5. Router path (no relay): docs per common router (FRITZ!Box, Keenetic, ASUS, TP-Link, MikroTik, OpenWrt) — where its
+   WOL button is; `doctor` prints the MAC to enter there. ISP cable boxes (Vodafone/UPC Connect Box …) usually have no
+   WOL → relay.
+6. Plugin: `.claude-plugin/plugin.json` (name `wake`), skill `/wake:setup` (guides the user through doctor → setup →
+   BIOS → Tailscale → relay/router → test, asks before every system change), launcher `launcher/vobank-wake(.cmd)`.
+7. Integration with autopilot-remote (optional): the Android app's "can't reach the computer" screen and the PWA's
+   settings get a "Turn on PC" entry when a relay link is saved (scan the relay's pairing QR). The phone page itself is
+   served by the PC, so the button lives in the APK's local page / a saved link to the relay page — nothing depends on
+   the PC being up.
+
+## Security
+- No open ports to the internet anywhere: the relay binds to Tailscale; RDP only from Tailscale.
+- The relay can only send a magic packet and report up/down: the worst a stolen phone does is turn the PC on.
+  Requests are signed (no token on the wire), replayed requests rejected, wakes rate-limited and logged.
+- setup changes system settings only after the user's explicit yes, with an exact undo; it never touches passwords,
+  accounts or BitLocker; it never disables the firewall, only adds one narrow rule.
+
+## Tests
+unittest, stdlib: magic packet bytes; MAC parsing; signing vectors shared with autopilot-remote; relay endpoints over a
+real local socket (wake sends to a fake UDP listener; status against a fake TCP listener); rate limit; replay; bind
+refusal; pcsetup with a fake runner (argv for every step, undo.json written first, idempotence, dry-run, non-admin
+refusal); doctor parsing of real command outputs (fixtures).

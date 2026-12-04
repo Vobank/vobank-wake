@@ -1,0 +1,484 @@
+"""The relay: a small always-on helper at home that sends the Wake-on-LAN packet when the phone asks.
+
+Runs on Linux, Termux, macOS or Windows with the standard library only. It binds to the Tailscale address
+(never to the open internet), serves a one-button web page, and answers two signed API calls:
+
+    GET  /api/status -> {"pc": "up"|"down", "since": <unix time>, ...}   (TCP connect to the PC's RDP port)
+    POST /api/wake   -> {"sent": true}                                   (3 magic packets, 1 s apart)
+
+Request signing is exactly autopilot-remote's scheme (autopilot_remote.py in claude-code-autopilot, `Remote.verify`,
+`signature_h`, `reply_signature`; client side web/sign.js, copied into web/): headers X-AR-Time, X-AR-Nonce,
+X-AR-Sig (+ X-AR-Body for POST) with
+    X-AR-Sig = HMAC-SHA256(secret, METHOD \\n PATH \\n TIME \\n NONCE \\n SHA256(BODY))
+and replies to /api/ carry X-AR-Reply-Sig = HMAC-SHA256(secret, "reply\\n" NONCE "\\n" STATUS "\\n" SHA256(BODY)).
+Old or future timestamps and repeated nonces are rejected. The secret is the base64url string itself (UTF-8 bytes
+are the HMAC key), as autopilot-remote uses its pairing token.
+
+Pairing link (analogous to autopilot-remote's): web `http://<host>:<port>/#pair=<secret>` (the secret stays in the
+URL fragment, never sent over the network) and app `vobank-wake://pair?url=<origin>&token=<secret>`.
+
+The relay never runs commands from requests and never starts a shell.
+"""
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, Optional
+from urllib.parse import quote, urlparse
+
+from . import __version__, magic
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+DEFAULT_PORT = 8765
+RDP_PORT = 3389
+SIG_WINDOW = 120        # seconds a signed request stays valid
+FUTURE_SKEW = 10        # seconds a request may be dated ahead of the relay's clock
+NONCE_KEEP = 600        # nonces are remembered 10 minutes
+MAX_BODY = 1024         # bytes; the relay's API takes no real body
+WAKE_LIMIT = 6          # wakes ...
+WAKE_WINDOW = 600       # ... per 10 minutes
+STATUS_CACHE = 3.0      # seconds
+STATUS_TIMEOUT = 1.5    # seconds for the TCP connect
+REQUEST_TIMEOUT = 15
+EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/sign.js": ("sign.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Cache-Control": "no-store",
+}
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST",
+    "Access-Control-Allow-Headers": "Content-Type, X-AR-Time, X-AR-Nonce, X-AR-Sig, X-AR-Body",
+    "Access-Control-Expose-Headers": "X-AR-Reply-Sig",
+    "Access-Control-Max-Age": "600",
+}
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+
+
+# ------------------------------------------------------------------------------------------- paths / config
+def config_path() -> Path:
+    """``~/.config/vobank-wake/relay.json`` (the same place on every OS)."""
+    return Path.home() / ".config" / "vobank-wake" / "relay.json"
+
+
+def log_path() -> Path:
+    """``~/.local/state/vobank-wake/wake.log``."""
+    return Path.home() / ".local" / "state" / "vobank-wake" / "wake.log"
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write `text` to `path`, creating it with mode 0600 on POSIX (Windows ACLs already default to the user)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if os.name == "posix":
+        os.chmod(str(path), 0o600)   # also tightens a file that already existed with looser rights
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read the relay config; raises SystemExit with a clear message if it is missing or unusable."""
+    p = path or config_path()
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        magic.parse_mac(cfg["mac"])
+        if not isinstance(cfg["secret"], str) or len(cfg["secret"]) < 32:
+            raise ValueError("secret too short")
+    except FileNotFoundError:
+        raise SystemExit(f"no relay config at {p}: run `python -m vobank_wake relay init --mac <PC MAC>` first")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"relay config {p} is not usable ({e}); run `relay init --force` to create a new one")
+    return cfg
+
+
+# ------------------------------------------------------------------------------------------- signing
+def signature_h(secret: str, method: str, path: str, ts: str, nonce: str, body_sha: str) -> str:
+    """Request signature (same as autopilot-remote's `signature_h`)."""
+    canonical = "\n".join([method.upper(), path, ts, nonce, body_sha])
+    return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def reply_signature(secret: str, nonce: str, status: int, body: bytes) -> str:
+    """Reply signature (same as autopilot-remote's `reply_signature`)."""
+    msg = f"reply\n{nonce}\n{int(status)}\n{hashlib.sha256(body).hexdigest()}"
+    return hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------- relay state
+class Relay:
+    """Everything the HTTP handler needs: secret, target PC, nonce memory, rate limit, status cache, wake log.
+
+    `wake_fn(mac, broadcast)` and `status_fn(host, port)` are injectable so tests need no real LAN; `clock`
+    likewise. `started` is the time before which signed requests are refused (nonces are kept in memory only, so
+    a request signed before a restart could be a replay).
+    """
+
+    def __init__(self, cfg: Dict[str, Any], wake_fn: Optional[Callable[[bytes, str], None]] = None,
+                 status_fn: Optional[Callable[[str, int], bool]] = None, clock: Callable[[], float] = time.time,
+                 wake_log: Optional[Path] = None, web_dir: Path = WEB_DIR, started: Optional[float] = None) -> None:
+        self.secret: str = cfg["secret"]
+        self.mac = magic.parse_mac(cfg["mac"])
+        self.pc_host: str = cfg.get("pc_host") or ""
+        self.broadcast: str = cfg.get("broadcast") or magic.DEFAULT_BROADCAST
+        self.rdp_port: int = int(cfg.get("rdp_port") or RDP_PORT)
+        self.wake_fn = wake_fn or self._default_wake
+        self.status_fn = status_fn or self._tcp_up
+        self.clock = clock
+        self.wake_log = wake_log if wake_log is not None else log_path()
+        self.web_dir = web_dir
+        self.started = clock() if started is None else started
+        self.lock = threading.Lock()
+        self.nonces: "OrderedDict[str, float]" = OrderedDict()
+        self.wakes: Deque[float] = deque()
+        self._status: Optional[Dict[str, Any]] = None
+        self._status_at = 0.0
+
+    @staticmethod
+    def _default_wake(mac: bytes, broadcast: str) -> None:
+        # Three packets, 1 s apart: in a thread so the phone gets its answer at once.
+        threading.Thread(target=magic.send_magic, args=(mac, broadcast), daemon=True).start()
+
+    @staticmethod
+    def _tcp_up(host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=STATUS_TIMEOUT):
+                return True
+        except OSError:
+            return False
+
+    def verify(self, method: str, path: str, headers: Any, body_sha: str, now: float) -> bool:
+        """Check the signature from the headers alone (autopilot-remote's `Remote.verify`): format, clock window,
+        HMAC, then each nonce once."""
+        ts, nonce, sig = (headers.get(h, "") or "" for h in ("X-AR-Time", "X-AR-Nonce", "X-AR-Sig"))
+        if not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                and re.fullmatch(r"[0-9a-f]{64}", sig)):
+            return False
+        t = int(ts)
+        if t < now - SIG_WINDOW or t > now + FUTURE_SKEW:
+            return False
+        if t <= self.started + FUTURE_SKEW:
+            return False
+        if not hmac.compare_digest(sig, signature_h(self.secret, method, path, ts, nonce, body_sha)):
+            return False
+        with self.lock:
+            for k in [k for k, seen in self.nonces.items() if now - seen > NONCE_KEEP]:
+                del self.nonces[k]
+            if nonce in self.nonces:
+                return False
+            self.nonces[nonce] = now
+            while len(self.nonces) > 50_000:
+                self.nonces.popitem(last=False)
+        return True
+
+    def status(self) -> Dict[str, Any]:
+        """{"pc": "up"|"down", "since": t, "pc_host": ...}; a TCP connect to PC:3389, cached for 3 s."""
+        now = self.clock()
+        with self.lock:
+            if self._status is not None and now - self._status_at < STATUS_CACHE:
+                return dict(self._status)
+        up = bool(self.pc_host) and self.status_fn(self.pc_host, self.rdp_port)
+        state = "up" if up else "down"
+        with self.lock:
+            since = self._status["since"] if self._status and self._status["pc"] == state else int(now)
+            self._status = {"pc": state, "since": since, "pc_host": self.pc_host, "version": __version__}
+            self._status_at = now
+            return dict(self._status)
+
+    def try_wake(self, client: str) -> Optional[int]:
+        """Send the packets and log it. Returns None, or the seconds to wait when the rate limit is hit."""
+        now = self.clock()
+        with self.lock:
+            while self.wakes and now - self.wakes[0] > WAKE_WINDOW:
+                self.wakes.popleft()
+            if len(self.wakes) >= WAKE_LIMIT:
+                return max(1, int(WAKE_WINDOW - (now - self.wakes[0])) + 1)
+            self.wakes.append(now)
+        self.wake_fn(self.mac, self.broadcast)
+        self._log_wake(now, client)
+        return None
+
+    def _log_wake(self, now: float, client: str) -> None:
+        try:
+            self.wake_log.parent.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+            with open(self.wake_log, "a", encoding="utf-8") as f:
+                f.write(f"{stamp} wake from {client}\n")
+        except OSError:
+            pass   # a full disk must not stop a wake
+
+
+# ------------------------------------------------------------------------------------------- HTTP
+def make_handler(relay: Relay):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"vobank-wake/{__version__}"
+        sys_version = ""
+        timeout = REQUEST_TIMEOUT
+
+        def log_message(self, fmt: str, *args: Any) -> None:   # never log paths with queries or headers
+            pass
+
+        def _send(self, status: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            if self.path.startswith("/api/"):
+                nonce = self.headers.get("X-AR-Nonce", "") or ""
+                if re.fullmatch(r"[0-9a-f]{32}", nonce):
+                    self.send_header("X-AR-Reply-Sig", reply_signature(relay.secret, nonce, int(status), body))
+                for k, v in CORS_HEADERS.items():
+                    self.send_header(k, v)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: int, data: Any, extra: Optional[Dict[str, str]] = None) -> None:
+            self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", extra)
+
+        def _authorized(self, body_sha: str) -> bool:
+            now = relay.clock()
+            if relay.verify(self.command, self.path, self.headers, body_sha, now):
+                return True
+            self.close_connection = True
+            reply: Dict[str, Any] = {"error": "not signed with this relay's secret: pair the app again",
+                                     "code": "unauthorized"}
+            nonce = self.headers.get("X-AR-Nonce", "") or ""
+            if re.fullmatch(r"[0-9a-f]{32}", nonce):   # signed clock, so a phone with a wrong clock can correct itself
+                reply["now"] = int(now)
+                reply["now_sig"] = hmac.new(relay.secret.encode("utf-8"), f"clock\n{nonce}\n{int(now)}".encode(),
+                                            hashlib.sha256).hexdigest()
+            self._json(HTTPStatus.UNAUTHORIZED, reply)
+            return False
+
+        def do_OPTIONS(self) -> None:  # noqa: N802   CORS preflight for the app
+            ok = self.path.startswith("/api/")
+            self._send(HTTPStatus.NO_CONTENT if ok else HTTPStatus.NOT_FOUND, b"", "text/plain")
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
+
+        def do_GET(self) -> None:  # noqa: N802
+            url = urlparse(self.path)
+            if url.path in STATIC:
+                return self._static(url.path)
+            if url.path != "/api/status":
+                return self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            if not self._authorized(EMPTY_SHA):
+                return
+            self._json(HTTPStatus.OK, relay.status())
+
+        def do_POST(self) -> None:  # noqa: N802
+            url = urlparse(self.path)
+            if url.path != "/api/wake":
+                return self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            raw = (self.headers.get("Content-Length", "0") or "0").strip()
+            if not re.fullmatch(r"\d{1,9}", raw):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "bad Content-Length"})
+            length = int(raw)
+            if length > MAX_BODY:
+                self.close_connection = True
+                return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request too large"})
+            body_sha = (self.headers.get("X-AR-Body", "") or "").lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", body_sha):
+                body_sha = ""
+            if not self._authorized(body_sha):
+                return
+            body = self.rfile.read(length) if length else b""
+            if len(body) != length or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), body_sha):
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "body does not match X-AR-Body"})
+            wait = relay.try_wake(self.client_address[0])
+            if wait is not None:
+                return self._json(HTTPStatus.TOO_MANY_REQUESTS,
+                                  {"error": "too many wakes; try again later", "code": "rate_limited",
+                                   "retry_after": wait}, {"Retry-After": str(wait)})
+            self._json(HTTPStatus.OK, {"sent": True})
+
+        def _static(self, path: str) -> None:
+            name, ctype = STATIC[path]
+            try:
+                body = (relay.web_dir / name).read_bytes()
+            except OSError:
+                return self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            self._send(HTTPStatus.OK, body, ctype, {"Content-Security-Policy": CSP})
+
+    return Handler
+
+
+def make_server(relay: Relay, bind: str, port: int) -> ThreadingHTTPServer:
+    """An HTTP server for `relay` on bind:port (port 0 picks a free one). Not started."""
+    srv = ThreadingHTTPServer((bind, port), make_handler(relay))
+    srv.daemon_threads = True
+    return srv
+
+
+# ------------------------------------------------------------------------------------------- binding rules
+class BindError(Exception):
+    """The relay refuses to start on the requested address."""
+
+
+def tailscale_ipv4() -> Optional[str]:
+    """This device's Tailscale IPv4 from `tailscale ip -4` (fixed argv, no shell), or None."""
+    for exe in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                r"C:\Program Files\Tailscale\tailscale.exe"):
+        try:
+            out = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        line = (out.stdout or "").strip().splitlines()
+        if out.returncode == 0 and line and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", line[0].strip()):
+            return line[0].strip()
+    return None
+
+
+def resolve_bind(bind: Optional[str], lan: bool, tailscale: Callable[[], Optional[str]] = tailscale_ipv4) -> str:
+    """Decide the address to listen on, or raise BindError.
+
+    --bind ADDR uses ADDR, but 0.0.0.0 / :: need --lan. --lan alone means 0.0.0.0 (all interfaces: only for a
+    trusted LAN). With neither, the Tailscale IPv4 is used; without Tailscale the relay refuses to start.
+    """
+    if bind:
+        if bind in ("0.0.0.0", "::", "") and not lan:
+            raise BindError("refusing to listen on all interfaces (0.0.0.0) without --lan; "
+                            "use the Tailscale address or pass --lan if you really mean your whole LAN")
+        return bind
+    if lan:
+        return "0.0.0.0"
+    ip = tailscale()
+    if not ip:
+        raise BindError("Tailscale address not found (`tailscale ip -4` failed): install and sign in to Tailscale, "
+                        "or pass --bind ADDR (or --lan for your local network, which is less safe)")
+    return ip
+
+
+# ------------------------------------------------------------------------------------------- pairing
+def pairing_links(host: str, port: int, secret: str) -> Dict[str, str]:
+    """The web link (secret in the fragment) and the app link, for the relay at host:port."""
+    origin = f"http://{host}:{port}"
+    return {"web": f"{origin}/#pair={secret}",
+            "app": f"vobank-wake://pair?url={quote(origin, safe='')}&token={quote(secret, safe='')}"}
+
+
+def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) -> None:
+    """Print the config facts, both pairing links and a text QR of the web link."""
+    from . import qr
+    out = out or sys.stdout
+    host = cfg.get("public_host") or "<tailscale-ip-of-this-device>"
+    links = pairing_links(host, int(cfg.get("port") or DEFAULT_PORT), cfg["secret"])
+    print(f"Config:    {path or config_path()}", file=out)
+    print(f"PC:        {cfg['mac']}  host {cfg.get('pc_host') or '(not set: status will show down)'}", file=out)
+    print(f"Bind:      {cfg.get('bind') or 'Tailscale address, port ' + str(cfg.get('port') or DEFAULT_PORT)}", file=out)
+    print("Pairing link (keep it private; it lets whoever has it turn your PC on):", file=out)
+    print(f"  {links['web']}", file=out)
+    print(f"  app: {links['app']}", file=out)
+    try:
+        qr.print_qr(links["web"], out)
+    except ValueError as e:
+        print(f"(no QR: {e})", file=out)
+
+
+# ------------------------------------------------------------------------------------------- CLI
+def _cmd_init(args: argparse.Namespace) -> int:
+    path = Path(args.config) if args.config else config_path()
+    try:
+        mac = magic.format_mac(magic.parse_mac(args.mac))
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    old: Dict[str, Any] = {}
+    if path.exists() and not args.force:
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+    secret = old.get("secret") if isinstance(old.get("secret"), str) and len(old.get("secret", "")) >= 32 \
+        else secrets.token_urlsafe(32)
+    host = args.host or old.get("public_host") or tailscale_ipv4()
+    cfg = {"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
+           "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
+           "port": args.port, "public_host": host or ""}
+    write_private(path, json.dumps(cfg, indent=2) + "\n")
+    print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if old.get("secret") == secret else ""))
+    print_pairing(cfg, path=path)
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    path = Path(args.config) if args.config else config_path()
+    cfg = load_config(path)
+    print_pairing(cfg, path=path)
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config) if args.config else None)
+    try:
+        bind = resolve_bind(args.bind, args.lan)
+    except BindError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    port = args.port or int(cfg.get("port") or DEFAULT_PORT)
+    relay = Relay(cfg)
+    try:
+        srv = make_server(relay, bind, port)
+    except OSError as e:
+        print(f"error: cannot listen on {bind}:{port}: {e}", file=sys.stderr)
+        return 2
+    print(f"vobank-wake relay listening on http://{bind}:{port}/ (every API request must be signed). Ctrl+C stops.")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    """Entry point for ``python -m vobank_wake relay ...``."""
+    ap = argparse.ArgumentParser(prog="vobank_wake relay", description="Wake-on-LAN relay for always-on devices.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init", help="write the config with a fresh secret and print the pairing link + QR")
+    p.add_argument("--mac", required=True, help="MAC address of the PC's wired network card")
+    p.add_argument("--pc-host", help="PC's Tailscale name or IP (for the status check and the Connect button)")
+    p.add_argument("--broadcast", help="broadcast address (default 255.255.255.255)")
+    p.add_argument("--host", help="address the phone uses to reach this relay (default: this Tailscale IP)")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--force", action="store_true", help="create a new secret even if a config exists")
+    p.add_argument("--config", help=argparse.SUPPRESS)
+    p = sub.add_parser("serve", help="run the relay")
+    p.add_argument("--bind", help="address to listen on (default: the Tailscale IPv4)")
+    p.add_argument("--port", type=int, help=f"port (default: config value or {DEFAULT_PORT})")
+    p.add_argument("--lan", action="store_true", help="allow listening on all interfaces / a LAN address (less safe)")
+    p.add_argument("--config", help=argparse.SUPPRESS)
+    p = sub.add_parser("status", help="show the config path, PC, bind and the pairing link again")
+    p.add_argument("--config", help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    return {"init": _cmd_init, "serve": _cmd_serve, "status": _cmd_status}[args.cmd](args)

@@ -1,0 +1,14 @@
+{
+  "name": "wake",
+  "displayName": "Wake",
+  "version": "0.1.0",
+  "description": "Turn your PC on from anywhere and go on working: Wake-on-LAN through your router or a tiny always-on relay, Remote Desktop only through Tailscale (never open to the internet), Visual Studio opens with your project when you sign in. Doctor, one-step setup with exact undo, signed requests. Pure Python standard library.",
+  "author": {
+    "name": "Vobank",
+    "url": "https://github.com/Vobank"
+  },
+  "homepage": "https://github.com/Vobank/vobank-wake",
+  "repository": "https://github.com/Vobank/vobank-wake",
+  "license": "MIT",
+  "keywords": ["wake-on-lan", "remote-desktop", "tailscale", "windows", "remote-work"]
+}
