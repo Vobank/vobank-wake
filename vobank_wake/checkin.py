@@ -520,8 +520,13 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     reachable then; press again).  Ages are measured on the ntfy server's clock (HTTP ``Date``), else the PC's."""
     body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
     server_now = getattr(body, "date", None)
+    global LAST_POLL
     if server_now is not None:
         cfg["clock_offset"] = round(server_now - _now(), 1)   # server minus PC: used when a hold ends
+    # (server time of this poll, monotonic clock then): a hold's end is placed on the server's clock from these, so a
+    # PC clock corrected during the hold cannot move it
+    LAST_POLL = (float(server_now) if server_now is not None
+                 else _now() + float(cfg.get("clock_offset", 0) or 0), _monotonic())
     if cfg.get("baseline_source") == "pc" and server_now is not None:
         # the PC clock may be off: keep the moment of enable, moved onto the server's clock by the measured offset
         # (replacing it with "now" would drop a press made between an offline enable and this first good poll)
@@ -606,7 +611,8 @@ def request_release() -> bool:
     return True
 
 
-LAST_HOLD_END: Optional[float] = None   # PC-clock time the last hold ended (for "slept": the last moment before the sleep)
+LAST_HOLD_END: Optional[float] = None   # monotonic time the last hold ended (for "slept": the last moment awake)
+LAST_POLL: Optional[Tuple[float, float]] = None   # (server time, monotonic time) of the last successful poll
 
 
 def keep_awake(hours: float) -> str:
@@ -648,14 +654,14 @@ def keep_awake(hours: float) -> str:
                 slept = dw - dm > SUSPEND_JUMP or dw > HOLD_STEP + SUSPEND_JUMP
             if slept:
                 reason = "slept"
-                hold_end = w0   # the last moment the PC was known awake: a press made during the sleep still counts
+                hold_end = m0   # the last moment the PC was known awake: a press made during the sleep still counts
                 break
             if os.path.exists(stop_path()):
                 reason = "stopped"
                 break
     finally:
         global LAST_HOLD_END
-        LAST_HOLD_END = hold_end if hold_end is not None else _now()
+        LAST_HOLD_END = hold_end if hold_end is not None else _monotonic()
         _set_execution_state(ES_CONTINUOUS)
         _rm(stop_path())
         _rm(hold_path())
@@ -663,7 +669,27 @@ def keep_awake(hours: float) -> str:
 
 
 def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
-    """One check-in.  Returns "woke", "nothing" or "error".  ``stay`` overrides the stored hours (0: no hold)."""
+    """One check-in.  Returns "woke", "nothing" or "error".  ``stay`` overrides the stored hours (0: no hold).
+
+    When a hold ends because the PC was put to sleep, the scheduled trigger that woke it again was skipped while this
+    process still ran (IgnoreNew), so it checks the mailbox once more right away: a press made during that sleep is
+    answered now, not one interval later."""
+    result = "nothing"
+    for _ in range(48):   # each pass is a full hold or a sleep; bounded anyway
+        reason = _check_once(cfg, stay)
+        if reason in ("error", "nothing"):
+            return result if result == "woke" else reason
+        result = "woke"
+        if reason != "slept":
+            return result
+        cfg = load_config()
+        if cfg is None:   # disabled (and forgotten) meanwhile
+            return result
+    return result
+
+
+def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
+    """Poll once; on a wake, hold and return the hold's end reason; else "nothing" / "error"."""
     hours = float(cfg.get("stay", DEFAULT_STAY)) if stay is None else stay
     cfg["last_check"] = int(_now())
     try:
@@ -689,17 +715,20 @@ def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
     LAST_HOLD_END = None
     reason = keep_awake(hours)
     if reason != "none":
-        # presses made while the PC was already awake are not new wakes: the floor moves to the end of the hold
-        # (on the server's clock when its offset is known), so a sleep or release is not undone at the next check
-        fresh = load_config() or cfg
-        ended = LAST_HOLD_END if LAST_HOLD_END is not None else _now()
-        fresh["baseline_time"] = int(ended + float(fresh.get("clock_offset", 0) or 0))
-        fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
-        save_config(fresh)
+        # presses made while the PC was already awake are not new wakes: the floor moves to the end of the hold, on
+        # the server's clock (poll time + awake time since), so a sleep or release is not undone at the next check
+        fresh = load_config()
+        if fresh is not None:   # None: disabled with --forget during the hold; never write the old secret back
+            if LAST_POLL is not None and LAST_HOLD_END is not None:
+                fresh["baseline_time"] = int(LAST_POLL[0] + (LAST_HOLD_END - LAST_POLL[1]))
+                fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
+            else:
+                fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0))
+            save_config(fresh)
     log({"done": "stay period over", "none": "no hold requested",
          "stopped": "hold released by `checkin release`",
          "slept": "the PC went to sleep; hold released"}.get(reason, reason))
-    return "woke"
+    return reason
 
 
 # --------------------------------------------------------------------------- doctor

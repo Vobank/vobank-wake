@@ -433,6 +433,33 @@ class HoldTests(Base):
         with mock.patch.object(C, "keep_awake", return_value="none"):
             self.assertEqual(C.run_check(c), "woke")
 
+    def test_forget_during_a_hold_is_not_undone(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+
+        def hold(h):
+            os.remove(C.config_path())     # `checkin disable --forget` while the hold runs
+            return "stopped"
+        with mock.patch.object(C, "keep_awake", side_effect=hold):
+            C.run_check(c)
+        self.assertFalse(os.path.exists(C.config_path()))
+
+    def test_after_a_sleep_the_holder_checks_again_at_once(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        seq = iter(["slept", "none"])
+
+        def hold(h):
+            r = next(seq)
+            if r == "slept":   # a press arrives while the PC sleeps
+                self.body = msg("p2", c["word"], int(self.now) + 30).encode()
+                self.now += 60
+            return r
+        with mock.patch.object(C, "keep_awake", side_effect=hold):
+            self.assertEqual(C.run_check(c), "woke")
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("message p2", f.read())
+
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")

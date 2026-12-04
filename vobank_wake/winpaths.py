@@ -117,7 +117,7 @@ _KEEP = ("USERNAME", "USERDOMAIN", "USERPROFILE", "COMPUTERNAME", "SystemDrive",
 
 def clean_env() -> Dict[str, str]:
     """Environment for child processes, built from an allowlist: an elevated process inherits the user's own
-    variables (HKCU\Environment, which the user can write), so nothing that decides which code is loaded is passed
+    variables (HKCU\\Environment, which the user can write), so nothing that decides which code is loaded is passed
     on (COR_*/DOTNET_* profilers, PSModulePath, PATH, PATHEXT, ComSpec, __PSLockdownPolicy, ...). Paths come from
     Windows' known folders; PowerShell's module path is pinned to the system modules (Program Files is added by
     PowerShell itself), so modules in the user's Documents are never loaded."""
