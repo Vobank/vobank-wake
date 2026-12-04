@@ -1,6 +1,6 @@
 # Wake — включить ПК из любого места и работать дальше
 
-[English](README.md) · **Русский**
+[English](README.md) | [**Русский**](README.ru.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Polski](README.pl.md) | [Українська](README.uk.md)
 
 ПК выключен, а вы не дома. Нажимаете на телефоне **«Включить ПК»**, ждёте надписи «в сети», подключаетесь через
 удалённый рабочий стол, вводите пароль Windows — а Visual Studio уже открыта с вашим проектом.
