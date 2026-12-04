@@ -375,11 +375,24 @@ def save_poll_state(cfg: Dict[str, Any]) -> bool:
         return False
     if cur is None or cur.get("topic") != cfg.get("topic") or cur.get("word") != cfg.get("word"):
         return False
-    for k in POLL_FIELDS:
+    # the mailbox position and the floor only move forward: `checkin test` (or another check) may have advanced them
+    # meanwhile, and an older copy must not bring an already handled or ignored message back
+    if (cfg.get("last_msg_time") or 0) >= (cur.get("last_msg_time") or 0):
+        for k in ("last_id", "last_msg_time"):
+            if k in cfg:
+                cur[k] = cfg[k]
+    rebased = (cfg.get("_rebased_from") is not None and cur.get("baseline_source") == "pc"
+               and cur.get("baseline_time") == cfg.get("_rebased_from"))   # this check moved the same PC floor
+    if rebased or (cfg.get("baseline_time") or 0) > (cur.get("baseline_time") or 0):
+        cur["baseline_time"] = cfg["baseline_time"]
+        if "baseline_source" in cfg:
+            cur["baseline_source"] = cfg["baseline_source"]
+    for k in ("last_check", "last_error", "last_wake", "clock_offset"):
         if k in cfg:
             cur[k] = cfg[k]
         else:
             cur.pop(k, None)
+    cur.pop("_rebased_from", None)
     save_config(cur)
     return True
 
@@ -587,6 +600,7 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if cfg.get("baseline_source") == "pc" and server_now is not None:
         # the PC clock may be off: keep the moment of enable, moved onto the server's clock by the measured offset
         # (replacing it with "now" would drop a press made between an offline enable and this first good poll)
+        cfg["_rebased_from"] = cfg["baseline_time"]   # (not saved) lets save_poll_state accept this one move back
         cfg["baseline_time"] = int(cfg["baseline_time"] + (server_now - _now())) - 60
         cfg["baseline_source"] = "server"
     floor = [t for t in (cfg.get("last_msg_time"), cfg.get("baseline_time")) if t is not None]
@@ -774,7 +788,10 @@ def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
         log("no wake word")
         return "nothing"
     cfg["last_wake"] = int(_now())
-    save_poll_state(cfg)           # remember the message BEFORE holding, so a crash cannot replay it
+    if not save_poll_state(cfg):   # remember the message BEFORE holding, so a crash cannot replay it
+        # enable --rotate or disable --forget ran during this poll: that button is no longer valid, so no hold
+        log("wake word received, but the check-in settings changed meanwhile (rotate/disable): not holding")
+        return "nothing"
     log("wake word received (message %s); keeping the PC awake for %s h" % (wake["id"], hours))
     try:
         publish(cfg, ACK_TEXT)

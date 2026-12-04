@@ -318,6 +318,32 @@ class RunTests(Base):
             C.run_check(c)
         self.assertNotEqual(C.load_config()["topic"], old_topic)
 
+    def test_a_check_cannot_move_the_floor_or_position_back(self):
+        c = self.cfg(baseline_time=self.now - 5000)
+        self.body = b""
+        real_get = C._http_get
+
+        def get_and_test_advances(*a, **k):
+            fresh = dict(C.load_config(), baseline_time=int(self.now) + 61, last_id="t9", last_msg_time=int(self.now))
+            C.save_config(fresh)                     # `checkin test` moved the floor and position meanwhile
+            return real_get(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get_and_test_advances):
+            C.run_check(c)
+        cur = C.load_config()
+        self.assertEqual((cur["baseline_time"], cur["last_id"]), (int(self.now) + 61, "t9"))
+
+    def test_no_hold_when_rotated_during_the_poll(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        real_get = C._http_get
+
+        def get_and_rotate(*a, **k):
+            C.save_config(dict(C.load_config(), topic="vw-" + "C" * 32, word="wake-yyyyyyyy"))
+            return real_get(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get_and_rotate),                 mock.patch.object(C, "keep_awake", side_effect=AssertionError("must not hold")):
+            self.assertEqual(C.run_check(c), "nothing")
+        self.assertEqual(self.posts, [])               # no acknowledgement either
+
     def test_forget_during_a_poll_is_not_undone(self):
         c = self.cfg()
         self.body = b""
