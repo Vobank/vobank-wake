@@ -1060,6 +1060,8 @@ def cmd_test(argv: List[str]) -> int:
     fresh = load_config()
     if fresh is not None:
         fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0)) + 1
+        if fresh.get("baseline_source") == "pc":
+            fresh["baseline_time"] += 60   # the first good poll re-bases a PC baseline minus 60 s: keep it past the word
         save_config(fresh)
     print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
           file=sys.stderr)

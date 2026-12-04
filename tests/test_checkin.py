@@ -492,6 +492,19 @@ class HoldTests(Base):
         with mock.patch.object(C, "_proc_start", return_value=7):
             self.assertIsNotNone(C.hold_info())
 
+    def test_failed_test_after_an_offline_enable_leaves_no_pending_wake(self):
+        self.cfg(baseline_time=self.now - 300, baseline_source="pc")
+        t_pub = self.now
+        self.get_error = "HTTP 503"
+        self.assertEqual(self.cli("test")[0], 1)
+        self.get_error = None
+        self.now += 600
+        c = C.load_config()
+        body = C._Body(msg("t", c["word"], int(t_pub) + 40).encode())   # the test's own word, published late in the retry
+        body.date = float(self.now)
+        self.body = body
+        self.assertEqual(C.run_check(c), "nothing")
+
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")
