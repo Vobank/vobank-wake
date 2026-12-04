@@ -373,6 +373,7 @@ def save_config(cfg: Dict[str, Any]) -> None:
                     raise CheckinError("could not save %s: %s" % (config_path(), e))
                 _sleep(0.1)
     except OSError as e:
+        log("could not save %s: %s" % (config_path(), e))
         raise CheckinError("could not save %s: %s" % (config_path(), e))
     finally:
         try:
@@ -792,6 +793,14 @@ def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
     return result
 
 
+def _save_state(cfg: Dict[str, Any]) -> Optional[bool]:
+    """save_poll_state that never raises: None when the file could not be written (logged by save_config)."""
+    try:
+        return save_poll_state(cfg)
+    except CheckinError:
+        return None
+
+
 def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
     """Poll once; on a wake, hold and return the hold's end reason; else "nothing" / "error"."""
     hours = float(cfg.get("stay", DEFAULT_STAY)) if stay is None else stay
@@ -800,16 +809,21 @@ def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
         wake = poll_with_retry(cfg)
     except CheckinError as e:
         cfg["last_error"] = str(e)
-        save_poll_state(cfg)
+        _save_state(cfg)
         log("check failed: %s" % e)
         return "error"
     cfg.pop("last_error", None)
     if wake is None:
-        save_poll_state(cfg)
+        if _save_state(cfg) is None:
+            return "error"
         log("no wake word")
         return "nothing"
     cfg["last_wake"] = int(_now())
-    if not save_poll_state(cfg):   # remember the message BEFORE holding, so a crash cannot replay it
+    saved = _save_state(cfg)
+    if saved is None:   # the message could not be remembered: holding now would replay it at the next check
+        log("wake word received, but checkin.json could not be written: not holding (see the error above)")
+        return "error"
+    if not saved:   # remember the message BEFORE holding, so a crash cannot replay it
         # enable --rotate or disable --forget ran during this poll: that button is no longer valid, so no hold
         log("wake word received, but the check-in settings changed meanwhile (rotate/disable): not holding")
         return "nothing"

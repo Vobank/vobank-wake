@@ -369,6 +369,14 @@ class RunTests(Base):
             C.save_config(dict(c, every=15))
         self.assertEqual(C.load_config()["every"], 15)
 
+    def test_a_disk_error_while_saving_ends_the_check_without_a_traceback(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        with mock.patch.object(C.os, "fsync", side_effect=OSError(28, "No space left on device")),                 mock.patch.object(C, "keep_awake", side_effect=AssertionError("must not hold")):
+            self.assertEqual(C.run_check(c), "error")
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("could not save", f.read())
+
     def test_forget_during_a_poll_is_not_undone(self):
         c = self.cfg()
         self.body = b""
