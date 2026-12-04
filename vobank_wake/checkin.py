@@ -35,7 +35,8 @@ DEFAULT_EVERY = 10
 MIN_EVERY, MAX_EVERY = 5, 60
 DEFAULT_STAY = 3.0
 MIN_STAY, MAX_STAY = 0.5, 12.0
-FIRST_POLL_WINDOW = "15m"        # when no message was handled yet: only look this far back
+# when no message was handled yet the poll looks back as far as a wake may be old (2 x every + grace minutes);
+# the baseline then filters what came before enable
 HTTP_TIMEOUT = 10
 RESPONSE_CAP = 256 * 1024        # bytes read from the mailbox; complete lines up to this are processed
 DEFAULT_GRACE = 15               # minutes added to ``every``: a wake message older than that is dropped
@@ -470,7 +471,7 @@ def task_info(run=None) -> Tuple[bool, Optional[bool], Optional[int]]:
 # --------------------------------------------------------------------------- mailbox
 
 def poll_url(cfg: Dict[str, Any]) -> str:
-    since = cfg.get("last_id") or FIRST_POLL_WINDOW
+    since = cfg.get("last_id") or "%dm" % (2 * int(cfg.get("every", DEFAULT_EVERY)) + int(cfg.get("wake_grace", 15)))
     return "%s/%s/json?poll=1&since=%s" % (cfg["server"], cfg["topic"], urllib.parse.quote(str(since), safe=""))
 
 

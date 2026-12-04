@@ -117,8 +117,8 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
   posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
   match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
-- Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`, `baseline_source: "pc"`; the first good poll replaces it with the HTTP `Date` minus
-  60 s and sets `"server"`; messages below the baseline are logged "ignored: older than the baseline"). A wake older
+- Hold lifecycle: `enable` polls once to record the mailbox baseline (failure: `baseline_time = now`, `baseline_source: "pc"`; the first good poll moves it onto the server's clock by the
+  measured offset (HTTP `Date` minus the PC clock), minus 60 s, and sets `"server"`; messages below the baseline are logged "ignored: older than the baseline"). A wake older
   than 2 x `every` + `wake_grace` (15) min is dropped but marked seen; its age uses the poll response's HTTP `Date`
   (PC clock if absent). The hold loop steps 5 s; each step checks the stop
   file (`checkin release` / `disable` create it; no process killing) and sleep: Windows `GetTickCount64` minus
@@ -130,7 +130,7 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   line by line up to 256 KiB, keeps complete lines, advances `since` to the last one and logs "truncated".
   `checkin.json` is validated field by field on load; `run` logs a bad file to checkin.log.
 - `doctor` adds `checkin_*` checks (task + WakeToRun, Sleep-after `STANDBYIDLE` AC != 0, `UNATTENDSLEEP` if readable,
-  `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1, `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
+  `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
   `powercfg /a` has S3 or S0 low power idle, hibernate-after on AC) when check-in is configured or with `--checkin`.
 - Threat model: the topic is the secret and only wakes the PC; RDP still needs Tailscale and the Windows password.
   ntfy.sh sees the topic and the polling (self-host with `--server`). Seams for tests: `_run`, `_http_get`,

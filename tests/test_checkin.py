@@ -172,7 +172,10 @@ class TaskXmlTests(Base):
 class PollTests(Base):
     def test_url_first_and_since_last(self):
         c = self.cfg()
-        self.assertEqual(C.poll_url(c), "https://ntfy.sh/%s/json?poll=1&since=15m" % c["topic"])
+        win = 2 * c["every"] + c.get("wake_grace", 15)
+        self.assertEqual(C.poll_url(c), "https://ntfy.sh/%s/json?poll=1&since=%dm" % (c["topic"], win))
+        c30 = dict(c, every=30)   # a fresh topic with long intervals still sees a press made 20 min before the check
+        self.assertIn("since=75m", C.poll_url(c30))
         c["last_id"] = "abc123"
         self.assertTrue(C.poll_url(c).endswith("/json?poll=1&since=abc123"))
 
