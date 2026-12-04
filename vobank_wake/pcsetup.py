@@ -960,6 +960,11 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
             and not (r.get("Name", "").startswith("RemoteDesktop-") and r in stock)]
 
 
+# Where the individual items of a step live in its record: a key holding {name: value}, or None when the keys of
+# the step itself are the items (one registry value each).
+ITEM_KEYS: Dict[str, Optional[str]] = {"wake_magic": "adapters", "wake_device": "devices", "fw_stock": "rules"}
+
+
 def merge_step(sid: str, old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
     """Merge one step's recorded values per item (registry value, adapter, device, firewall rule): the first known
     value of an item wins; an ``unknown`` item is replaced by a later known one, never the other way round; items
