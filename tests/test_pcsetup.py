@@ -1227,6 +1227,29 @@ class Round4(Base):
         self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # RDP not turned on
         self.assertEqual(self.reg.data[("HKLM", P.RDP_TCP_KEY, "UserAuthentication")], 0)
 
+    def test_stock_rule_on_domain_private_is_disabled_and_undone(self):
+        self.sys.rules = stock_rules("Domain,Private")
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(any(r["Name"].startswith("RemoteDesktop-") for r in self.sys.rules))
+        rec = self.read_undo()["steps"]["fw_stock"]["rules"]
+        self.assertEqual({v["profile"] for v in rec.values()}, {"Domain,Private"})
+        rc, out = self.call("undo")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(any(r["Name"].startswith("RemoteDesktop-") and r["Profile"] == "Domain,Private"
+                            for r in self.sys.rules), out)
+
+    def test_rdp_already_on_with_blocking_rule_says_it_is_on(self):
+        self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")] = 0
+        self.reg.data[("HKLM", P.RDP_TCP_KEY, "UserAuthentication")] = 1
+        self.sys.rules = stock_rules("Public") + [{
+            "Name": "Foreign-RDP", "Display": "Foreign", "Profile": "Any", "Protocol": "TCP", "LocalPort": "3389",
+            "Remote": "Any", "Program": "Any", "Service": "Any", "Interface": "Any"}]
+        rc, out = self.call("setup", "--yes")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Remote Desktop is ON and these rules let it in from outside Tailscale", out)
+        self.assertNotIn("is not turned on", out)
+
     def test_launchers_no_longer_export_the_user(self):
         root = os.path.join(os.path.dirname(__file__), "..", "launcher")
         for name in ("vobank-wake", "vobank-wake.cmd"):
@@ -1285,14 +1308,13 @@ class Round4(Base):
         self.assertEqual([p["Name"] for p in profiles], ["Domain", "Private", "Public"])
 
     # ---- stock rules judged like any other rule
-    def test_stock_rule_on_private_blocks_rdp_like_a_foreign_one(self):
+    def test_stock_rule_on_private_is_disabled_like_any_enabled_stock_rule(self):
         self.sys.rules = stock_rules("Domain,Private")
         rc, out = self.call("setup", "--yes")
-        self.assertEqual(rc, 1)
-        self.assertIn("refused", out)
-        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 0)
         fw = [c for c in P.run_doctor()["checks"] if c["id"] == "firewall"][0]
-        self.assertEqual(fw["status"], "FAIL")
+        self.assertEqual(fw["status"], "ok")
 
     # ---- run entry ownership between the two records
     def entry(self):

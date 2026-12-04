@@ -891,9 +891,14 @@ def build_plan(project: Optional[str], editor: str, strict: bool = True,
             lines = ["  %s\n    disable: Disable-NetFirewallRule -Name %s\n    or limit: Set-NetFirewallRule -Name %s "
                      "-RemoteAddress %s" % (_rule_label(r), _q(r.get("Name", "")), _q(r.get("Name", "")),
                                             TAILSCALE_RANGE) for r in blockers]
-            warns.append(REFUSED + "Remote Desktop is not turned on: another firewall rule can let port 3389 in "
-                         "from outside Tailscale. Disable or limit each of these rules (an elevated PowerShell), "
-                         "then run setup again:\n" + "\n".join(lines)
+            if deny == 0:
+                head = ("Remote Desktop is ON and these rules let it in from outside Tailscale: disable or narrow "
+                        "them (an elevated PowerShell), then run setup again:\n")
+            else:
+                head = ("Remote Desktop is not turned on: another firewall rule can let port 3389 in from outside "
+                        "Tailscale. Disable or limit each of these rules (an elevated PowerShell), then run setup "
+                        "again:\n")
+            warns.append(REFUSED + head + "\n".join(lines)
                          + "\n  (a rule from Group Policy must be changed in the policy)")
         elif ops or UNKNOWN in (deny, nla):
             steps.append({"id": "rdp", "title": "turn Remote Desktop on with NLA",
@@ -938,7 +943,7 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
                     _cmd_op(_ps("New-NetFirewallRule -Name %s -DisplayName %s -Direction Inbound -Action Allow "
                                 "-Protocol TCP -LocalPort 3389 -RemoteAddress %s -InterfaceAlias %s -Profile Any"
                                 % (_q(RULE_NAME), _q(RULE_DISPLAY), TAILSCALE_RANGE, _q(TAILSCALE_ALIAS))))]})
-    stock = [r for r in rules if r.get("Name", "").startswith("RemoteDesktop-") and _has_public(r.get("Profile", ""))]
+    stock = [r for r in rules if r.get("Name", "").startswith("RemoteDesktop-")]
     entries: Dict[str, Any] = {}
     if stock:
         ops = []

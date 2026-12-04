@@ -102,6 +102,22 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' 
 
 
 # ------------------------------------------------------------------------------------------- paths / config
+def cfg_port(cfg: Dict[str, Any]) -> int:
+    """The config's port (default DEFAULT_PORT); ValueError when it is not a number from 1 to 65535."""
+    v = cfg.get("port")
+    if v is None or v == "":
+        return DEFAULT_PORT
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise ValueError("port must be a number from 1 to 65535, got %r" % (v,))
+    try:
+        n = int(v)
+    except ValueError:
+        raise ValueError("port must be a number from 1 to 65535, got %r" % (v,))
+    if not 1 <= n <= 65535:
+        raise ValueError("port must be a number from 1 to 65535, got %r" % (v,))
+    return n
+
+
 def config_path() -> Path:
     """``~/.config/vobank-wake/relay.json`` (the same place on every OS)."""
     return Path.home() / ".config" / "vobank-wake" / "relay.json"
@@ -139,6 +155,8 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
         magic.parse_mac(cfg["mac"])
         if not isinstance(cfg["secret"], str) or len(cfg["secret"]) < 32:
             raise ValueError("secret too short")
+        if "port" in cfg:
+            cfg_port(cfg)
     except FileNotFoundError:
         raise SystemExit(f"no relay config at {p}: run `python -m vobank_wake relay init --mac <PC MAC>` first")
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -227,6 +245,7 @@ class Relay:
                 return
             if changed:   # a new secret starts with a clean replay memory and the just-started window
                 self.nonces.clear()
+                self.wakes.clear()   # the old holder's wakes must not lock the new phone out
                 self.started = self.clock()
 
     def _default_wake(self, mac: bytes, broadcast: str) -> None:
@@ -650,10 +669,10 @@ def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) ->
     out = out or sys.stdout
     detected = cfg.get("public_host") or tailscale_ipv4()   # looked up again on every `relay status`
     host = detected or "<tailscale-ip-of-this-device>"
-    links = pairing_links(host, int(cfg.get("port") or DEFAULT_PORT), cfg["secret"])
+    links = pairing_links(host, cfg_port(cfg), cfg["secret"])
     print(f"Config:    {path or config_path()}", file=out)
     print(f"PC:        {cfg['mac']}  host {cfg.get('pc_host') or '(not set: status will show down)'}", file=out)
-    print(f"Bind:      {cfg.get('bind') or 'Tailscale address, port ' + str(cfg.get('port') or DEFAULT_PORT)}", file=out)
+    print(f"Listens:   `relay serve` binds to this device's Tailscale address, port {cfg_port(cfg)}", file=out)
     print("Pairing link (keep it private; it lets whoever has it turn your PC on):", file=out)
     print(f"  {links['web']}", file=out)
     print(f"  app: {links['app']}", file=out)
@@ -692,13 +711,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
     except (ValueError, TypeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    try:
+        old_port = cfg_port(old)
+    except ValueError as e:
+        if not args.port:
+            print(f"error: the existing config {path}: {e}; pass --port", file=sys.stderr)
+            return 2
+        old_port = DEFAULT_PORT
     keep = _good_secret(old) and not args.force
     secret = old["secret"] if keep else secrets.token_urlsafe(32)
     host = args.host or old.get("public_host") or tailscale_ipv4()
     cfg = dict(old)   # every field not given on the command line stays (rdp_port, bind, ...)
     cfg.update({"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
                 "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
-                "port": args.port or int(old.get("port") or DEFAULT_PORT), "public_host": host or ""})
+                "port": args.port or old_port, "public_host": host or ""})
     write_private(path, json.dumps(cfg, indent=2) + "\n")
     print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if keep else ""))
     print_pairing(cfg, path=path)
@@ -731,7 +757,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except BindError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    port = args.port or int(cfg.get("port") or DEFAULT_PORT)
+    port = args.port or cfg_port(cfg)
     relay = Relay(cfg, config_file=cfg_path)
     try:
         srv = make_server(relay, bind, port)
@@ -769,7 +795,7 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--wait-tailscale", type=float, default=0, metavar="SECONDS",
                    help="if no Tailscale address is found, retry every 5 s for up to this long (default 0: exit at once)")
     p.add_argument("--config", help=argparse.SUPPRESS)
-    p = sub.add_parser("status", help="show the config path, PC, bind and the pairing link again")
+    p = sub.add_parser("status", help="show the config path, PC, listen port and the pairing link again")
     p.add_argument("--config", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     return {"init": _cmd_init, "rotate": _cmd_rotate, "serve": _cmd_serve, "status": _cmd_status}[args.cmd](args)

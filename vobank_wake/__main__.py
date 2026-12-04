@@ -14,7 +14,7 @@ commands:
   setup    apply the fixes (needs an elevated prompt; --dry-run shows what it would do)
   undo     restore what setup changed
   wake     send a Wake-on-LAN magic packet:  wake --mac MAC [--broadcast ADDR] [--count 3]
-  relay    always-on helper:  relay init|serve|status ...
+  relay    always-on helper:  relay init|serve|status|rotate ...
 """
 
 

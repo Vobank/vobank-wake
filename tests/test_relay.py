@@ -745,6 +745,42 @@ class Round9(ServerCase):
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_rotate_clears_wake_history(self):
+        path = Path(self.tmp.name) / "w.json"
+        self._full(path)
+        self.relay.config_file = path
+        self.relay._cfg_stat = self.relay._stat_key()
+        for _ in range(relay.WAKE_LIMIT):
+            self.assertEqual(self.call("POST", "/api/wake", b"{}")[0], 200)
+        self.assertEqual(self.call("POST", "/api/wake", b"{}")[0], 429)
+        rc, _ = self._run("rotate", "--config", str(path))
+        self.assertEqual(rc, 0)
+        new = json.loads(path.read_text())["secret"]
+        self.assertEqual(self.call("GET", "/api/status")[0], 401)   # the reload happens here
+        self.now += 20
+        self.assertEqual(self.call("POST", "/api/wake", b"{}", secret=new)[0], 200)
+
+    def test_bad_port_in_config_is_a_clean_error(self):
+        for bad in ("abc", 0, 70000):
+            path = Path(self.tmp.name) / "p.json"
+            self._full(path)
+            cfg = json.loads(path.read_text())
+            cfg["port"] = bad
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            for cmd in ("serve", "status", "rotate"):
+                with self.assertRaises(SystemExit) as cm:
+                    self._run(cmd, "--config", str(path))
+                self.assertIn("port", str(cm.exception))
+            rc, _ = self._run("init", "--config", str(path))
+            self.assertEqual(rc, 2)
+
+    def test_status_prints_no_bind_field(self):
+        path = Path(self.tmp.name) / "b.json"
+        self._full(path)
+        _, out = self._run("status", "--config", str(path))
+        self.assertNotIn("Bind:", out)
+        self.assertIn("9123", out)
+
     def test_rotate_without_config_fails(self):
         with self.assertRaises(SystemExit):
             self._run("rotate", "--config", str(Path(self.tmp.name) / "none.json"))

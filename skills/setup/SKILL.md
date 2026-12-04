@@ -18,13 +18,16 @@ never opened to the internet. The Windows password is typed into the Remote Desk
 1. **Doctor (read-only, always first):** `vobank-wake doctor`. Show the results in short; note the wired network
    card's MAC address (needed later). If the only network is Wi-Fi, say plainly that waking over Wi-Fi rarely works and
    a cable is needed.
-2. **Prepare the PC:** first `vobank-wake setup --project "<absolute project path>" --dry-run`, show the list of changes,
-   and ask for an explicit yes. Setup needs an administrator prompt: give the user the exact command to run there
-   (`setup --project ... --yes`); never try to elevate yourself. `vobank-wake undo` puts everything back.
-3. **BIOS (the user does it):** after a restart open the BIOS/UEFI setup; turn on "Wake on LAN" / "Power On By
+2. **Tailscale (before setup):** install it on the PC and the phone/laptop (https://tailscale.com/download), sign in
+   with the same account (suggest a security key or 2FA), then run doctor again: it shows the PC's Tailscale name.
+   Setup refuses the Remote Desktop and firewall steps while the PC has no Tailscale adapter. If setup was already run
+   before Tailscale, run it again after.
+3. **Prepare the PC:** first `vobank-wake setup --project "<absolute project path>" --dry-run`, show the list of
+   changes, and ask for an explicit yes. Setup needs an administrator prompt: give the user EXACTLY the elevated
+   command that setup/doctor print (it has `cd /d` and `--for-user`); never hand-write it and never try to elevate
+   yourself. `vobank-wake undo` puts everything back.
+4. **BIOS (the user does it):** after a restart open the BIOS/UEFI setup; turn on "Wake on LAN" / "Power On By
    PCI-E" / "Resume by PME", turn off "ErP" / "EuP" / "Deep Sleep". Names differ by board maker; doctor prints them.
-4. **Tailscale:** install it on the PC and the phone/laptop (https://tailscale.com/download), sign in with the same
-   account (suggest a security key or 2FA), then run doctor again: it shows the PC's Tailscale name.
 5. **Who wakes the PC:** ask for the router model. If its app or web page has Wake-on-LAN (FRITZ!Box, Keenetic, ASUS,
    TP-Link Deco/Tether, MikroTik, OpenWrt), the user adds the PC's MAC there — done. Otherwise (provider cable boxes
    usually have none) set up the relay on an always-on device: `vobank-wake relay init --mac <MAC> --pc-host <Tailscale
