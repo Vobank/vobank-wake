@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   kontrolü atlatır) atılır, yaşı ntfy sunucusunun saatinden (HTTP `Date`) alınır, bu yüzden bilgisayar saatinin yanlış olması önemli değildir: bilgisayarın oturumu kapalıysa veya yeniden başlıyorsa tekrar basın. Bilgisayar
   zaten uyanıkken yapılan basışlar, tutma bittikten sonra yok sayılır, böylece uykuya almanız bir sonraki kontrolde geri alınmaz.
 - Diğer komutlar: `checkin status` (maskelenmiş topic, görev, son kontrol, son uyanma), `checkin test` (uyandırma sözcüğünü yayınlar
-  ve bir kez kontrol eder), `checkin release` (tutmayı bitirir), `checkin disable [--forget]`, `checkin enable --rotate` (yeni topic ve sözcük).
+  ve posta kutusunu kontrol eder, sunucu yavaşsa en fazla iki kez daha yeniden okur), `checkin release` (tutmayı bitirir), `checkin disable [--forget]`, `checkin enable --rotate` (yeni topic ve sözcük).
 - Gizlilik ve güvenlik: **topic gizli bilgidir.** Ona sahip olan yalnızca bilgisayarı uyandırabilir: oturum açmak yine
   Tailscale ve Windows parolasını gerektirir. ntfy.sh topic'i ve bilgisayarın onu sorguladığını görür; bunu önlemek için kendi ntfy
   sunucunuzla `--server` kullanın. Topic'e asla başka bir şey koymayın. Telefon düğmesinin bağlantısına parola gibi davranın; `--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Kurulum
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Bağımsız alternatif (birini seçin; ikisini birden kurmayın): `claude plugin marketplace add Vobank/vobank-wake`, ardından `claude plugin install wake@vobank-wake`.
 Sonra Claude Code içinde: `/wake:setup` — her adımda size rehberlik eder ve her değişiklikten önce sorar. Claude Code olmadan:
 aşağıdaki komutlarla `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) (Python 3.9+).
 

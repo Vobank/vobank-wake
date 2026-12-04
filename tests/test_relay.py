@@ -609,6 +609,15 @@ class TailscaleDetection(unittest.TestCase):
             relay.print_pairing(cfg, out=out)
         self.assertIn(f"http://100.80.1.2:8765/#pair={SECRET}", out.getvalue())
         self.assertNotIn("<tailscale-ip", out.getvalue())
+        text = out.getvalue()
+        self.assertLess(text.index("autopilot Android app"), text.index("phone browser"))
+        links = relay.pairing_links("100.80.1.2", 8765, SECRET)
+        from vobank_wake import qr
+        encoded = []
+        with mock.patch.object(relay, "tailscale_ipv4", return_value="100.80.1.2"),                 mock.patch.object(qr, "print_qr", lambda link, o=None: encoded.append(link)):
+            relay.print_pairing(cfg, out=io.StringIO())
+        self.assertEqual(encoded, [links["app"], links["web"]])
+        qr.encode(links["app"])   # fits the supported QR versions
         out = io.StringIO()
         with mock.patch.object(relay, "tailscale_ipv4", return_value=None):
             relay.print_pairing(cfg, out=out)

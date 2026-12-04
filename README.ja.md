@@ -35,7 +35,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   破棄され、その経過時間はntfyサーバーの時計(HTTPの `Date`)から取るため、PCの時計が狂っていても問題ありません。PCがサインアウト中や再起動中だった場合は、もう一度押してください。PCがすでに
   起きている間に押された操作は、保持が終わった後に無視されるので、スリープさせた操作が次の確認で取り消されることはありません。
 - その他のコマンド: `checkin status`(topicはマスク表示、タスク、最後の確認、最後の復帰)、`checkin test`(ウェイクワードを投稿して
-  1回確認)、`checkin release`(保持を終了)、`checkin disable [--forget]`、`checkin enable --rotate`(新しいtopicとワード)。
+  メールボックスを確認し、サーバーの反映が遅ければ最大2回まで再読込)、`checkin release`(保持を終了)、`checkin disable [--forget]`、`checkin enable --rotate`(新しいtopicとワード)。
 - プライバシーとセキュリティ: **topicが秘密です。** topicを知っていてもできるのはPCを起こすことだけで、サインインには引き続き
   TailscaleとWindowsのパスワードが必要です。ntfy.shはtopicと、PCがそれをポーリングしていることを見ます。これを避けるには、自前のntfyサーバーを `--server` で指定してください。
   topicにそれ以外のものを入れないでください。スマートフォンのボタンのリンクはパスワードと同様に扱ってください。`--rotate` で
@@ -55,9 +55,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## インストール
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+単独版の代替(どちらか一方のみ。両方は入れないでください): `claude plugin marketplace add Vobank/vobank-wake` の後に `claude plugin install wake@vobank-wake`。
 その後Claude Codeで `/wake:setup` を実行します。すべての手順を案内し、変更の前に確認します。Claude Codeを使わない場合は、
 `launcher/vobank-wake`(Windowsでは `launcher\vobank-wake.cmd`)に下記のコマンドを渡します(Python 3.9以上)。
 

@@ -35,7 +35,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   Prüfung), wird verworfen; sein Alter wird anhand der Uhr des ntfy-Servers (HTTP `Date`) bestimmt, eine falsche PC-Uhr spielt also keine Rolle: War der PC abgemeldet oder startete er neu, drücke erneut. Tastendrücke, die erfolgen, während der PC
   schon wach ist, werden nach dem Ende der Haltephase ignoriert, damit das Schlafenlegen beim nächsten Check nicht rückgängig gemacht wird.
 - Weitere Befehle: `checkin status` (Topic maskiert, Aufgabe, letzte Prüfung, letztes Aufwecken), `checkin test` (veröffentlicht das Weckwort
-  und prüft einmal), `checkin release` (beendet eine Haltephase), `checkin disable [--forget]`, `checkin enable --rotate` (neues Topic und neues Wort).
+  und prüft das Postfach, liest es bei langsamem Server bis zu zweimal erneut), `checkin release` (beendet eine Haltephase), `checkin disable [--forget]`, `checkin enable --rotate` (neues Topic und neues Wort).
 - Datenschutz und Sicherheit: **Das Topic ist das Geheimnis.** Wer es hat, kann den PC nur aufwecken: Für die Anmeldung braucht es weiterhin
   Tailscale und das Windows-Passwort. ntfy.sh sieht das Topic und dass der PC es abfragt; mit `--server` und einem eigenen ntfy-Server
   lässt sich das vermeiden. Lege nie etwas anderes im Topic ab. Behandle den Link des Handy-Buttons wie ein Passwort; `--rotate`
@@ -56,9 +56,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Installation
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Eigenständige Alternative (eines wählen; nicht beide installieren): `claude plugin marketplace add Vobank/vobank-wake`, dann `claude plugin install wake@vobank-wake`.
 Dann in Claude Code: `/wake:setup` — es führt dich durch jeden Schritt und fragt vor jeder Änderung nach. Ohne Claude Code:
 `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) mit den unten stehenden Befehlen (Python 3.9+).
 

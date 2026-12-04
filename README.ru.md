@@ -38,7 +38,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://ваш-ntfy
   checkin.json; переживает один пропущенный опрос) отбрасывается (возраст считается по часам сервера ntfy, заголовок `Date`): если ПК был без входа в систему или перезагружался, нажмите ещё раз. Нажатия, сделанные, когда ПК уже не спал, после
   окончания удержания не учитываются: если вы его усыпили, следующая проверка не разбудит его снова.
 - Другие команды: `checkin status` (топик скрыт, задача, последняя проверка и пробуждение), `checkin test`
-  (публикует слово и проверяет один раз), `checkin release` (снять удержание), `checkin disable [--forget]`, `checkin enable --rotate` (новый топик и слово).
+  (публикует слово и проверяет ящик, при необходимости перечитывая его ещё до двух раз, если сервер медлит), `checkin release` (снять удержание), `checkin disable [--forget]`, `checkin enable --rotate` (новый топик и слово).
 - После обновления плагина или Python выполните `checkin enable` ещё раз: задача хранит путь к программе, а `doctor`
   сообщает, если она указывает на удалённую версию.
 - Приватность и безопасность: **топик — это секрет.** Кто его знает, может только разбудить ПК: для входа всё равно
@@ -62,9 +62,10 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://ваш-ntfy
 
 ## Установка
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Отдельная альтернатива (выберите одно; не ставьте оба): `claude plugin marketplace add Vobank/vobank-wake`, затем `claude plugin install wake@vobank-wake`.
 Затем в Claude Code: `/wake:setup` — проведёт по всем шагам и спросит перед каждым изменением. Без Claude Code:
 `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) с командами ниже (Python 3.9+).
 

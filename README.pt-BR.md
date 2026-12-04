@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   perdida) é descartado, com a idade tomada do relógio do servidor ntfy (HTTP `Date`), então um relógio errado no PC não importa: se o PC estava desconectado ou reiniciando, toque de novo. Toques feitos enquanto o PC
   já está desperto são ignorados depois que a retenção termina, para que colocá-lo em suspensão não seja desfeito na próxima verificação.
 - Outros comandos: `checkin status` (topic mascarado, tarefa, última verificação, último despertar), `checkin test` (publica a palavra de despertar
-  e verifica uma vez), `checkin release` (encerra uma retenção), `checkin disable [--forget]`, `checkin enable --rotate` (novo topic e nova palavra).
+  e verifica a caixa, relendo até mais duas vezes se o servidor demorar), `checkin release` (encerra uma retenção), `checkin disable [--forget]`, `checkin enable --rotate` (novo topic e nova palavra).
 - Privacidade e segurança: **o topic é o segredo.** Quem o tiver só pode despertar o PC: entrar ainda exige
   Tailscale e a senha do Windows. O ntfy.sh vê o topic e que o PC o consulta; use `--server` com o seu próprio servidor ntfy
   para evitar isso. Nunca coloque mais nada no topic. Trate o link do botão do celular como uma senha; `--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Instalação
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Alternativa independente (escolha uma; não instale as duas): `claude plugin marketplace add Vobank/vobank-wake` e depois `claude plugin install wake@vobank-wake`.
 Depois, no Claude Code: `/wake:setup` — ele guia você por cada etapa e pergunta antes de cada alteração. Sem o Claude Code:
 `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) com os comandos abaixo (Python 3.9+).
 

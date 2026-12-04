@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   vérification manquée) est abandonné, son âge étant pris sur l'horloge du serveur ntfy (HTTP `Date`), donc une mauvaise horloge du PC n'a pas d'importance : si le PC était déconnecté ou en train de redémarrer, appuyez de nouveau. Les appuis faits alors que le PC
   est déjà éveillé sont ignorés après la fin du maintien, afin que la mise en veille ne soit pas annulée à la vérification suivante.
 - Autres commandes : `checkin status` (topic masqué, tâche, dernière vérification, dernier réveil), `checkin test` (publie le mot de réveil
-  et vérifie une fois), `checkin release` (termine un maintien), `checkin disable [--forget]`, `checkin enable --rotate` (nouveau topic et nouveau mot).
+  et vérifie la boîte, la relisant jusqu'à deux fois de plus si le serveur tarde), `checkin release` (termine un maintien), `checkin disable [--forget]`, `checkin enable --rotate` (nouveau topic et nouveau mot).
 - Confidentialité et sécurité : **le topic est le secret.** Qui l'a ne peut que réveiller le PC : se connecter exige toujours
   Tailscale et le mot de passe Windows. ntfy.sh voit le topic et que le PC l'interroge ; utilisez `--server` avec votre propre serveur ntfy
   pour l'éviter. Ne mettez jamais rien d'autre dans le topic. Traitez le lien du bouton du téléphone comme un mot de passe ; `--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Installation
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Alternative autonome (choisissez l'une, n'installez pas les deux) : `claude plugin marketplace add Vobank/vobank-wake` puis `claude plugin install wake@vobank-wake`.
 Puis dans Claude Code : `/wake:setup` — il vous guide à chaque étape et demande avant chaque changement. Sans Claude Code :
 `launcher/vobank-wake` (Windows : `launcher\vobank-wake.cmd`) avec les commandes ci-dessous (Python 3.9+).
 

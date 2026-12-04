@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   检查）会被丢弃，其时长取自 ntfy 服务器的时钟（HTTP `Date`），因此电脑时钟不准也没有关系：如果电脑当时已注销或正在重启，请再按一次。电脑
   已经唤醒时按下的按键会在保持结束后被忽略，因此让它睡眠的操作不会在下一次检查时被撤销。
 - 其他命令：`checkin status`（topic 已遮蔽、任务、上次检查、上次唤醒）、`checkin test`（发布唤醒词
-  并检查一次）、`checkin release`（结束保持）、`checkin disable [--forget]`、`checkin enable --rotate`（新的 topic 和唤醒词）。
+  并检查邮箱，服务器反应慢时最多再重读两次）、`checkin release`（结束保持）、`checkin disable [--forget]`、`checkin enable --rotate`（新的 topic 和唤醒词）。
 - 隐私与安全：**topic 就是秘密。** 拥有它的人只能唤醒电脑：登录仍然需要
   Tailscale 和 Windows 密码。ntfy.sh 能看到 topic 以及电脑在轮询它；若要避免这一点，请用 `--server` 指向你自己的 ntfy
   服务器。千万不要往 topic 里放其他任何东西。把手机按钮的链接当作密码对待；`--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## 安装
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+独立替代方案（二选一，不要同时安装）：`claude plugin marketplace add Vobank/vobank-wake`，然后 `claude plugin install wake@vobank-wake`。
 然后在 Claude Code 中运行：`/wake:setup`——它会带你完成每一步，并在每次更改前询问。不使用 Claude Code 时：
 使用 `launcher/vobank-wake`（Windows：`launcher\vobank-wake.cmd`）加上下面的命令（Python 3.9+）。
 

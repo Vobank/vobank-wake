@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   перевірку), відкидається, а його вік береться з годинника сервера ntfy (HTTP `Date`), тож хибний годинник ПК не має значення: якщо ПК був без сесії або перезавантажувався, натисніть ще раз. Натискання, зроблені, коли ПК
   уже не спить, ігноруються після завершення утримання, тож переведення в сон не скасується наступною перевіркою.
 - Інші команди: `checkin status` (замаскований topic, завдання, остання перевірка, останнє пробудження), `checkin test` (публікує слово-пробудник
-  і перевіряє один раз), `checkin release` (завершує утримання), `checkin disable [--forget]`, `checkin enable --rotate` (новий topic і нове слово).
+  і перевіряє скриньку, а якщо сервер повільний, перечитує її ще до двох разів), `checkin release` (завершує утримання), `checkin disable [--forget]`, `checkin enable --rotate` (новий topic і нове слово).
 - Приватність і безпека: **topic — це секрет.** Хто його має, може лише розбудити ПК: для входу все одно потрібні
   Tailscale і пароль Windows. ntfy.sh бачить topic і те, що ПК його опитує; щоб цього уникнути, використайте `--server` зі своїм ntfy-сервером.
   Ніколи не кладіть у topic нічого іншого. Ставтеся до посилання кнопки на телефоні як до пароля; `--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Встановлення
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Окрема альтернатива (оберіть одне; не ставте обидва): `claude plugin marketplace add Vobank/vobank-wake`, потім `claude plugin install wake@vobank-wake`.
 Потім у Claude Code: `/wake:setup` — він проведе вас через кожен крок і спитає перед кожною зміною. Без Claude Code:
 `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) з наведеними нижче командами (Python 3.9+).
 

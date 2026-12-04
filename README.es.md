@@ -36,7 +36,7 @@ vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.e
   perdida) se descarta, y su antigüedad se toma del reloj del servidor ntfy (HTTP `Date`), así que un reloj del PC erróneo no importa: si el PC tenía la sesión cerrada o se estaba reiniciando, pulsa de nuevo. Las pulsaciones hechas mientras el PC
   ya está despierto se ignoran cuando termina la retención, para que poner el PC en suspensión no se deshaga en la siguiente comprobación.
 - Otros comandos: `checkin status` (topic enmascarado, tarea, última comprobación, última activación), `checkin test` (publica la palabra de activación
-  y comprueba una vez), `checkin release` (termina una retención), `checkin disable [--forget]`, `checkin enable --rotate` (nuevo topic y nueva palabra).
+  y comprueba el buzón, releyéndolo hasta dos veces más si el servidor tarda), `checkin release` (termina una retención), `checkin disable [--forget]`, `checkin enable --rotate` (nuevo topic y nueva palabra).
 - Privacidad y seguridad: **el topic es el secreto.** Quien lo tenga solo puede despertar el PC: iniciar sesión sigue requiriendo
   Tailscale y la contraseña de Windows. ntfy.sh ve el topic y que el PC lo consulta; usa `--server` con tu propio servidor ntfy
   para evitarlo. No pongas nunca nada más en el topic. Trata el enlace del botón del móvil como una contraseña; `--rotate`
@@ -57,9 +57,10 @@ phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-
 
 ## Instalación
 ```
-claude plugin marketplace add Vobank/vobank-wake
-claude plugin install wake@vobank-wake
+claude plugin marketplace add Vobank/claude-code-autopilot
+claude plugin install wake@vobank
 ```
+Alternativa independiente (elija una; no instale ambas): `claude plugin marketplace add Vobank/vobank-wake` y luego `claude plugin install wake@vobank-wake`.
 Luego, en Claude Code: `/wake:setup` — te guía por cada paso y pregunta antes de cada cambio. Sin Claude Code:
 `launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) con los comandos de abajo (Python 3.9+).
 

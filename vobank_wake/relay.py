@@ -710,7 +710,7 @@ def pairing_links(host: str, port: int, secret: str) -> Dict[str, str]:
 
 
 def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) -> None:
-    """Print the config facts, both pairing links and a text QR of the web link."""
+    """Print the config facts, both pairing links and a text QR of each (app first)."""
     from . import qr
     out = out or sys.stdout
     detected = cfg.get("public_host") or tailscale_ipv4()   # looked up again on every `relay status`
@@ -728,10 +728,12 @@ def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) ->
               "placeholder by hand / run `relay init --host <tailscale-ip>`. No QR is drawn for a placeholder.",
               file=out)
         return
-    try:
-        qr.print_qr(links["web"], out)
-    except ValueError as e:
-        print(f"(no QR: {e})", file=out)
+    for label, key in (("For the autopilot Android app (Turn on PC button)", "app"), ("For a phone browser", "web")):
+        print(f"{label}:", file=out)
+        try:
+            qr.print_qr(links[key], out)
+        except ValueError as e:
+            print(f"(no QR: {e})", file=out)
 
 
 # ------------------------------------------------------------------------------------------- CLI
