@@ -477,6 +477,21 @@ class HoldTests(Base):
         self.assertAlmostEqual(asked[1], C.RUN_BUDGET_H - 12.0, places=3)   # only what is left of the run's budget
         self.assertEqual(len(asked), 2)                                    # then the run ends, never past the limit
 
+    def test_tick_gap_threshold(self):
+        def run(gap):
+            clocks = iter([(100.0, 100.0), (105.0 + gap, 105.0)] * 400)
+            with mock.patch.object(C, "_awake_clocks", side_effect=lambda: next(clocks)),                     mock.patch.object(C, "_sleep", self.sleeper()):
+                return C.keep_awake(0.01)
+        self.assertEqual(run(8.0), "slept")      # an 8 s sleep right before the next trigger still ends the hold
+        self.assertEqual(run(4.0), "done")
+
+    def test_forward_clock_correction_does_not_hide_a_running_holder(self):
+        with open(C.hold_path(), "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "start": self.now, "end": self.now + 3600, "ctime": 7}, f)
+        self.now += 4 * 3600                          # the clock jumped past the recorded end
+        with mock.patch.object(C, "_proc_start", return_value=7):
+            self.assertIsNotNone(C.hold_info())
+
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")

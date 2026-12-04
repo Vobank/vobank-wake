@@ -582,7 +582,8 @@ def _rm(path: str) -> None:
 
 
 def hold_info() -> Optional[Dict[str, Any]]:
-    """The running hold (pid, start, end) or None; a record past its end time or whose holder is dead is stale."""
+    """The running hold (pid, start, end) or None; a record whose holder is dead (or another process now has its pid)
+    is stale."""
     h = _hold_record()
     return h if h is not None and _holder_alive(h) else None
 
@@ -601,7 +602,9 @@ def _hold_record() -> Optional[Dict[str, Any]]:
         return None
     if not (isinstance(h, dict) and _num(h.get("end")) and _num(h.get("start")) and isinstance(h.get("pid"), int)):
         return None
-    return h if h["end"] > _now() else None
+    if isinstance(h.get("ctime"), int) and not isinstance(h.get("ctime"), bool):
+        return h   # pid + creation time decide; the end time would hide a live holder after a forward clock correction
+    return h if h["end"] > _now() else None   # no creation time recorded: the end time is all we have
 
 
 def request_release() -> bool:
@@ -626,7 +629,7 @@ def keep_awake(hours: float) -> str:
 
     Returns "none", "done", "stopped" (``checkin release``) or "slept" (the PC was put to sleep on purpose, so the
     hold ends and the process exits).  Windows: tick count (counts sleep) minus unbiased interrupt time (does not)
-    grew by more than 60 s; elsewhere the wall clock outran the monotonic clock.  A clock correction is no sleep."""
+    grew by more than SLEEP_GAP (5 s); elsewhere the wall clock outran the monotonic clock.  A clock correction is no sleep."""
     if hours <= 0:
         return "none"
     _rm(stop_path())

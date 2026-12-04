@@ -5,6 +5,11 @@
 First version.
 
 - `doctor`, `setup`, `undo` for the Windows PC; `wake`, `relay init|rotate|serve|status` for the always-on device.
+- Check-in mode for homes without an always-on device or a router with Wake-on-LAN: the PC sleeps (S3), a per-user
+  scheduled task wakes it every N minutes to read a private ntfy.sh topic, and the phone's home-screen button publishes
+  the wake word; on a match the PC holds itself awake (`checkin enable|run|status|release|disable|test`). A hold ends on
+  time, on `checkin release`/`disable`, or when the user puts the PC to sleep (then it checks again at once); presses
+  made while the PC was already awake never wake it later; ages use ntfy's clock.
 - Firewall: our rule allows TCP 3389 only from 100.64.0.0/10 and only on the `Tailscale` network adapter. Setup refuses
   the Remote Desktop and firewall steps while that adapter does not exist, and stops without changes when the firewall
   cannot be read. The audit counts only rules that can actually reach Remote Desktop (inbound, enabled, Allow, not

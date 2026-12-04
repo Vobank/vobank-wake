@@ -140,7 +140,7 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   `powercfg /a` has S3 or S0 low power idle, hibernate-after on AC) when check-in is configured or with `--checkin`.
 - Threat model: the topic is the secret and only wakes the PC; RDP still needs Tailscale and the Windows password.
   ntfy.sh sees the topic and the polling (self-host with `--server`). Seams for tests: `_run`, `_http_get`,
-  `_http_post`, `_set_execution_state`, `_sleep`, `_monotonic`, `data_dir`.
+  `_http_post`, `_set_execution_state`, `_sleep`, `_monotonic`, `_now`, `_awake_clocks`, `_pid_alive`, `_proc_start`, `data_dir`.
 
 ## Security
 - No open ports to the internet anywhere: the relay binds to Tailscale; RDP only from Tailscale.
