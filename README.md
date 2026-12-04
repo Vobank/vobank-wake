@@ -10,6 +10,32 @@ Part of the [Vobank](https://github.com/Vobank) family of Claude Code plugins. W
 Pure Python standard library, no accounts or cloud of ours.
 
 ## How it works
+
+### No device at home? Use Sleep + check-in (works with any router)
+No always-on device and no Wake-on-LAN on your router? Put the PC to **Sleep** (not Shut down) and turn on check-in mode:
+```
+vobank-wake checkin enable [--every 10] [--stay 3] [--server https://your-ntfy.example.org]
+```
+- A per-user Task Scheduler task wakes the PC from Sleep every N minutes (5-60, default 10; "Wake the computer to run
+  this task") and runs `checkin run`. It reads a small mailbox on [ntfy.sh](https://ntfy.sh) (free publish/subscribe
+  over HTTPS). If your phone left the wake word there, the PC stays awake for `--stay` hours (default 3) and posts
+  "PC is awake" to the same topic; otherwise the check ends in seconds and Windows sleeps again.
+- `enable` prints the phone button (a link plus a QR code): open it on the phone, then Chrome menu, **Add to Home
+  screen**, name it *Turn on PC*. Then Remote Desktop over Tailscale as usual.
+- No BIOS change, no router change, no administrator rights, no stored password (the task runs only while you are
+  signed in, so lock the screen instead of signing out).
+- Trade-offs: the PC wakes **up to N minutes** after you press the button. Sleep draws about 2-5 W. A full **Shut
+  down** cannot be woken without a device at home: use Sleep. Needs Sleep (S3 or modern standby) and wake timers
+  allowed on AC power (`doctor --checkin` checks this).
+- Other commands: `checkin status` (topic masked, task, last check, last wake), `checkin test` (publishes the wake word
+  and checks once), `checkin disable [--forget]`, `checkin enable --rotate` (new topic and word).
+- Privacy and security: **the topic is the secret.** Whoever has it can only wake the PC: signing in still needs
+  Tailscale and the Windows password. ntfy.sh sees the topic and that the PC polls it; use `--server` for your own ntfy
+  server to avoid that. Never put anything else in the topic. Treat the phone button's link like a password; `--rotate`
+  replaces it. The topic and wake word live in `%LOCALAPPDATA%\vobank-wake\checkin.json` (your own file); the log is
+  `checkin.log` next to it.
+
+### With an always-on device
 ```
 phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-on-LAN ──► PC
       └──────────── Remote Desktop over Tailscale (you type the password) ──────┘

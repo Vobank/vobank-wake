@@ -14,6 +14,15 @@ so the router (if it has a Wake-on-LAN button) or a small always-on device at ho
 NAS) sends it. Remote Desktop runs only inside Tailscale, a private network between the user's own devices; it is
 never opened to the internet. The Windows password is typed into the Remote Desktop app; this tool never sees it.
 
+**First ask: is there an always-on device at home (Raspberry Pi, NAS, old phone) or a router with Wake-on-LAN?**
+If not, use **check-in mode** instead of steps 4-5 (no BIOS, no router, no admin rights): the user puts the PC to
+Sleep (not Shut down); run `vobank-wake doctor --checkin` (needs Sleep S3/modern standby and wake timers on AC), then
+`vobank-wake checkin enable [--every 10]`, show the printed link/QR, and have the user open it on the phone and add it
+to the home screen as "Turn on PC". Say plainly: wake-up takes up to N minutes, Sleep uses ~2-5 W, full Shut down
+cannot be woken this way, the topic/link is a secret (ntfy.sh sees it; `--server` for a self-hosted ntfy). Prove it
+with `vobank-wake checkin test`, then sleep the PC and press the button. `checkin disable [--forget]` removes it.
+Steps 1-3 and 6 (doctor, Tailscale, setup, Remote Desktop) still apply.
+
 ## Steps (stop and ask at each change to the system)
 1. **Doctor (read-only, always first):** `vobank-wake doctor`. Show the results in short; note the wired network
    card's MAC address (needed later). If the only network is Wi-Fi, say plainly that waking over Wi-Fi rarely works and

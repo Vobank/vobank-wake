@@ -1,0 +1,479 @@
+"""Tests for vobank_wake.checkin: fakes only (no real scheduled task, no network, no real power state)."""
+import contextlib
+import io
+import json
+import os
+import re
+import tempfile
+import unittest
+from unittest import mock
+
+from vobank_wake import checkin as C
+from vobank_wake import winpaths
+
+SYS32 = r"C:\Windows\System32"
+REAL_GET = C._http_get      # the original, before setUp patches the module attribute
+
+
+def msg(i, text, t, event="message"):
+    return json.dumps({"id": i, "time": t, "event": event, "topic": "x", "message": text})
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now = 1_800_000_000
+        self.mono = 0.0
+        self.sleeps = []
+        self.states = []
+        self.posts = []
+        self.gets = []
+        self.body = b""
+        self.get_error = None
+        self.runs = []
+        self.run_result = (0, "", "")
+        for name, val in [("data_dir", lambda: self.tmp.name), ("_now", lambda: self.now),
+                          ("_monotonic", lambda: self.mono), ("_sleep", self.fake_sleep),
+                          ("_http_get", self.fake_get), ("_http_post", self.fake_post),
+                          ("_set_execution_state", lambda f: self.states.append(f) or 1),
+                          ("_run", self.fake_run)]:
+            p = mock.patch.object(C, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(winpaths, "_system_directory", return_value=SYS32)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_sleep(self, s):
+        self.sleeps.append(s)
+        self.mono += s
+
+    def fake_get(self, url, timeout=10, cap=0):
+        self.gets.append((url, timeout, cap))
+        if self.get_error:
+            raise C.CheckinError(self.get_error)
+        return self.body
+
+    def fake_post(self, url, text, timeout=10):
+        self.posts.append((url, text))
+
+    def fake_run(self, argv):
+        self.runs.append(argv)
+        return self.run_result
+
+    def cfg(self, **kw):
+        c = {"topic": "vw-" + "A" * 32, "word": "wake-abcdefgh", "server": "https://ntfy.sh", "every": 10, "stay": 3.0}
+        c.update(kw)
+        C.save_config(c)
+        return c
+
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = C.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+
+class TaskXmlTests(Base):
+    def xml(self, **kw):
+        a = dict(python=r"C:\Python\pythonw.exe", workdir=r"C:\plug in", every=10, stay=3.0, user=r"PC\me",
+                 start="2026-12-04T10:00:00")
+        a.update(kw)
+        return C.build_task_xml(**a)
+
+    def test_content(self):
+        x = self.xml()
+        self.assertIn("<WakeToRun>true</WakeToRun>", x)
+        self.assertIn("<Interval>PT10M</Interval>", x)
+        self.assertNotIn("<Duration>", x)
+        self.assertIn("<DisallowStartIfOnBatteries>false<", x)
+        self.assertIn("<StopIfGoingOnBatteries>false<", x)
+        self.assertIn("<StartWhenAvailable>false<", x)
+        self.assertIn("<MultipleInstancesPolicy>IgnoreNew<", x)
+        self.assertIn("<ExecutionTimeLimit>PT4H0M<", x)          # stay 3 h + 1 h
+        self.assertIn("<Command>C:\\Python\\pythonw.exe</Command>", x)
+        self.assertIn("<Arguments>-E -s -m vobank_wake checkin run</Arguments>", x)
+        self.assertIn("<WorkingDirectory>C:\\plug in</WorkingDirectory>", x)
+        self.assertIn("<LogonType>InteractiveToken</LogonType>", x)
+        self.assertIn("<RunLevel>LeastPrivilege</RunLevel>", x)
+        self.assertNotIn("Password", x)
+        self.assertNotIn("S4U", x)
+
+    def test_paths_absolute_and_escaped(self):
+        x = self.xml(workdir=r"C:\a&b", user=r"D\<x>")
+        self.assertIn("C:\\a&amp;b", x)
+        self.assertIn("D\\&lt;x&gt;", x)
+
+    def test_interval_follows_option(self):
+        self.assertIn("<Interval>PT25M</Interval>", self.xml(every=25))
+
+    def test_xml_is_well_formed(self):
+        import xml.dom.minidom
+        xml.dom.minidom.parseString(self.xml().split("?>", 1)[1])
+
+    def test_schtasks_argv_absolute(self):
+        for argv in (C.schtasks_create_argv(r"C:\x.xml"), C.schtasks_delete_argv(), C.schtasks_query_argv()):
+            self.assertTrue(os.path.isabs(argv[0]))
+            self.assertEqual(os.path.basename(argv[0]).lower(), "schtasks.exe")
+            self.assertEqual(os.path.dirname(argv[0]), SYS32)
+        self.assertEqual(C.schtasks_create_argv(r"C:\x.xml")[1:], ["/Create", "/TN", C.TASK_NAME, "/XML", r"C:\x.xml", "/F"])
+
+    def test_enable_writes_xml_and_calls_schtasks(self):
+        seen = {}
+
+        def run(argv):
+            self.runs.append(argv)
+            with open(argv[argv.index("/XML") + 1], encoding="utf-16") as f:
+                seen["xml"] = f.read()
+            return 0, "", ""
+        with mock.patch.object(C, "_run", run), mock.patch.object(C, "python_for_task", return_value=r"C:\Py\python.exe"):
+            rc, out, err = self.cli("enable", "--every", "15", "--stay", "2")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("<Interval>PT15M</Interval>", seen["xml"])
+        self.assertIn("<ExecutionTimeLimit>PT3H0M<", seen["xml"])
+        self.assertTrue(os.path.isabs(re.search(r"<WorkingDirectory>(.*)</", seen["xml"]).group(1)))
+        cfg = C.load_config()
+        self.assertTrue(re.fullmatch(r"vw-[A-Za-z0-9_-]{20,}", cfg["topic"]))
+        self.assertIn("https://ntfy.sh/%s/publish?message=%s" % (cfg["topic"], cfg["word"]), out)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "checkin-task.xml")))
+
+    def test_enable_rejects_bad_options(self):
+        for bad in (["--every", "4"], ["--every", "61"], ["--every", "x"], ["--stay", "99"]):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.cli("enable", *bad)
+        rc, _, err = self.cli("enable", "--server", "http://ntfy.example.org")
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.runs, [])
+
+    def test_enable_keeps_topic_unless_rotate(self):
+        self.cli("enable")
+        t1 = C.load_config()["topic"]
+        self.cli("enable")
+        self.assertEqual(C.load_config()["topic"], t1)
+        self.cli("enable", "--rotate")
+        self.assertNotEqual(C.load_config()["topic"], t1)
+
+    def test_enable_schtasks_failure(self):
+        self.run_result = (1, "", "Access denied")
+        rc, _, err = self.cli("enable")
+        self.assertEqual(rc, 2)
+        self.assertIn("Access denied", err)
+
+    def test_topic_alphabet(self):
+        for _ in range(20):
+            self.assertRegex(C.new_topic(), r"^vw-[A-Za-z0-9_-]{20,}$")
+
+
+class PollTests(Base):
+    def test_url_first_and_since_last(self):
+        c = self.cfg()
+        self.assertEqual(C.poll_url(c), "https://ntfy.sh/%s/json?poll=1&since=15m" % c["topic"])
+        c["last_id"] = "abc123"
+        self.assertTrue(C.poll_url(c).endswith("/json?poll=1&since=abc123"))
+
+    def test_phone_url(self):
+        c = self.cfg(server="https://ntfy.example.org")
+        self.assertEqual(C.phone_url(c), "https://ntfy.example.org/%s/publish?message=wake-abcdefgh" % c["topic"])
+
+    def test_parse_multiple_and_picks_newest_wake(self):
+        body = "\n".join([msg("a", "hello", 10), msg("b", "wake-abcdefgh", 11), msg("c", "other", 12),
+                          msg("d", "wake-abcdefgh", 13), msg("e", "x", 5, event="open")]).encode()
+        wake, newest = C.parse_messages(body, "wake-abcdefgh")
+        self.assertEqual(wake["id"], "d")
+        self.assertEqual(newest["id"], "d")
+
+    def test_wrong_word_and_case(self):
+        body = "\n".join([msg("a", "WAKE-ABCDEFGH", 10), msg("b", "wake-abcdefgh ", 11), msg("c", "wake", 12)]).encode()
+        wake, newest = C.parse_messages(body, "wake-abcdefgh")
+        self.assertIsNone(wake)
+        self.assertEqual(newest["id"], "c")
+
+    def test_old_and_handled_messages_ignored(self):
+        body = "\n".join([msg("a", "wake-abcdefgh", 10), msg("b", "wake-abcdefgh", 20)]).encode()
+        self.assertEqual(C.parse_messages(body, "wake-abcdefgh", last_id="b", last_time=20)[0], None)
+        self.assertIsNone(C.parse_messages(body[:body.index(b"\n")], "wake-abcdefgh", last_id=None, last_time=11)[0])
+        self.assertEqual(C.parse_messages(body, "wake-abcdefgh", last_id="a", last_time=10)[0]["id"], "b")
+
+    def test_malformed_lines(self):
+        body = b'not json\n{"id": 1}\n[1,2]\n{"event":"message","id":"a","time":"x","message":"wake-abcdefgh"}\n' \
+               b'{"event":"message","id":"a","time":true,"message":"wake-abcdefgh"}\n\xff\xfe\n' \
+               + msg("z", "wake-abcdefgh", 50).encode()
+        wake, newest = C.parse_messages(body, "wake-abcdefgh")
+        self.assertEqual(wake["id"], "z")
+        self.assertEqual(C.parse_messages(b"", "w"), (None, None))
+        self.assertEqual(C.parse_messages(b"{{{", "w"), (None, None))
+
+    def test_poll_once_records_last_seen(self):
+        c = self.cfg()
+        self.body = (msg("m1", "hi", 100) + "\n" + msg("m2", "wake-abcdefgh", 101)).encode()
+        self.assertEqual(C.poll_once(c)["id"], "m2")
+        self.assertEqual((c["last_id"], c["last_msg_time"]), ("m2", 101))
+        url, timeout, cap = self.gets[0]
+        self.assertEqual((timeout, cap), (10, C.RESPONSE_CAP))
+        self.assertTrue(url.startswith("https://"))
+        self.assertIsNone(C.poll_once(c))            # the same body again: already handled
+
+    def test_http_get_size_cap_and_scheme(self):
+        class R:
+            def __init__(s, data): s.data = data
+            def read(s, n=-1): return s.data[:n]
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+
+        class O:
+            def __init__(s, data): s.data = data
+            def open(s, req, timeout=None): return R(s.data)
+        with mock.patch.object(C.urllib.request, "build_opener", return_value=O(b"x" * 11)):
+            with self.assertRaises(C.CheckinError):
+                REAL_GET("https://ntfy.sh/t/json", 10, 10)
+            self.assertEqual(REAL_GET("https://ntfy.sh/t/json", 10, 11), b"x" * 11)
+        with self.assertRaises(C.CheckinError):
+            REAL_GET("http://ntfy.sh/t/json")
+
+    def test_retry_until_network_up(self):
+        c = self.cfg()
+        results = [C.CheckinError("down"), C.CheckinError("down"), msg("m", "wake-abcdefgh", 9).encode()]
+
+        def get(url, timeout=10, cap=0):
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        with mock.patch.object(C, "_http_get", get):
+            self.assertEqual(C.poll_with_retry(c)["id"], "m")
+        self.assertEqual(self.sleeps, [5, 5])
+
+    def test_retry_gives_up_within_45s(self):
+        self.get_error = "down"
+        with self.assertRaises(C.CheckinError):
+            C.poll_with_retry(self.cfg())
+        self.assertLessEqual(sum(self.sleeps), 45)
+        self.assertGreaterEqual(len(self.gets), 5)
+
+
+class RunTests(Base):
+    def test_nothing_exits_quickly_without_keep_awake(self):
+        c = self.cfg()
+        self.body = msg("a", "hi", 1).encode()
+        self.assertEqual(C.run_check(c), "nothing")
+        self.assertEqual(self.states, [])
+        self.assertEqual(self.sleeps, [])
+        saved = C.load_config()
+        self.assertEqual(saved["last_id"], "a")
+        self.assertEqual(saved["last_check"], self.now)
+        self.assertNotIn("last_wake", saved)
+
+    def test_wake_holds_with_right_flags_then_releases(self):
+        c = self.cfg(stay=1.0)
+        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.assertEqual(C.run_check(c), "woke")
+        self.assertEqual(self.states, [C.ES_CONTINUOUS | C.ES_SYSTEM_REQUIRED, C.ES_CONTINUOUS])
+        self.assertEqual(C.ES_CONTINUOUS | C.ES_SYSTEM_REQUIRED, 0x80000001)
+        self.assertAlmostEqual(sum(self.sleeps), 3600)
+        self.assertEqual(C.load_config()["last_wake"], self.now)
+        self.assertEqual(self.posts, [("https://ntfy.sh/%s" % c["topic"], "PC is awake")])
+        with open(C.log_path(), encoding="utf-8") as f:
+            self.assertIn("wake word received", f.read())
+
+    def test_state_released_when_interrupted(self):
+        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+
+        def boom(s):
+            raise KeyboardInterrupt
+        with mock.patch.object(C, "_sleep", boom), self.assertRaises(KeyboardInterrupt):
+            C.run_check(self.cfg())
+        self.assertEqual(self.states[-1], C.ES_CONTINUOUS)
+
+    def test_same_message_does_not_wake_twice(self):
+        c = self.cfg(stay=0.5)
+        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.assertEqual(C.run_check(c), "woke")
+        self.assertEqual(C.run_check(C.load_config()), "nothing")
+        self.assertTrue(self.gets[-1][0].endswith("since=w1"))
+
+    def test_stay_override_zero_does_not_hold(self):
+        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+        self.assertEqual(C.run_check(self.cfg(), stay=0), "woke")
+        self.assertEqual(self.states, [])
+
+    def test_ack_failure_does_not_stop(self):
+        self.body = msg("w1", "wake-abcdefgh", 77).encode()
+
+        def bad(url, text, timeout=10):
+            raise C.CheckinError("no")
+        with mock.patch.object(C, "_http_post", bad):
+            self.assertEqual(C.run_check(self.cfg(stay=0.5)), "woke")
+
+    def test_error_is_logged_and_nonzero(self):
+        self.get_error = "mailbox unreachable"
+        self.cfg()
+        rc, _, _ = self.cli("run")
+        self.assertEqual(rc, 1)
+        self.assertIn("unreachable", C.load_config()["last_error"])
+
+    def test_run_without_config(self):
+        rc, _, err = self.cli("run")
+        self.assertEqual(rc, 2)
+        self.assertIn("enable", err)
+
+    def test_log_is_trimmed(self):
+        with open(C.log_path(), "w") as f:
+            f.write("x" * (C.LOG_LIMIT + 10) + "\n")
+        C.log("hello")
+        self.assertLess(os.path.getsize(C.log_path()), C.LOG_LIMIT)
+
+    def test_test_command(self):
+        c = self.cfg()
+        self.body = msg("t1", c["word"], 5).encode()
+        rc, out, _ = self.cli("test")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.posts[0][1], c["word"])
+        self.assertEqual(self.states, [])               # no 3 h hold in a test
+        self.body = b""
+        rc, _, err = self.cli("test")
+        self.assertEqual(rc, 1)
+
+
+class StatusDisableTests(Base):
+    XML = ("<Task><Triggers><TimeTrigger><Repetition><Interval>PT10M</Interval></Repetition></TimeTrigger></Triggers>"
+           "<Settings><WakeToRun>true</WakeToRun></Settings></Task>")
+
+    def test_mask(self):
+        t = "vw-" + "abcdefghij" * 3
+        self.assertNotIn(t, C.mask(t))
+        self.assertTrue(C.mask(t).startswith("vw-ab"))
+        rc, out, _ = self.cli("status")
+        self.assertIn("not set up", out)
+
+    def test_status_masks_topic_and_hides_word(self):
+        c = self.cfg(last_check=self.now, last_wake=self.now - 60)
+        self.run_result = (0, self.XML, "")
+        rc, out, _ = self.cli("status")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(c["topic"], out)
+        self.assertNotIn(c["word"], out)
+        self.assertIn("present, every 10 min, wakes the PC: yes", out)
+        self.assertIn("last check:", out)
+
+    def test_status_task_absent(self):
+        self.cfg()
+        self.run_result = (1, "", "ERROR")
+        self.assertIn("absent", self.cli("status")[1])
+
+    def test_disable_keeps_config(self):
+        self.cfg()
+        self.run_result = (0, self.XML, "")
+        rc, out, _ = self.cli("disable")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.runs[-1], C.schtasks_delete_argv())
+        self.assertIsNotNone(C.load_config())
+
+    def test_disable_forget(self):
+        self.cfg()
+        self.run_result = (0, self.XML, "")
+        self.assertEqual(self.cli("disable", "--forget")[0], 0)
+        self.assertFalse(os.path.exists(C.config_path()))
+
+    def test_disable_without_task_does_not_call_delete(self):
+        self.run_result = (1, "", "no task")
+        self.assertEqual(self.cli("disable")[0], 0)
+        self.assertNotIn(C.schtasks_delete_argv(), self.runs)
+
+    def test_damaged_config(self):
+        with open(C.config_path(), "w") as f:
+            f.write("{}")
+        self.assertEqual(self.cli("run")[0], 2)
+
+
+POWERCFG_A = """The following sleep states are available on this system:
+    Standby (S3)
+    Hibernate
+    Hybrid Sleep
+
+The following sleep states are not available on this system:
+    Standby (S1)
+        The system firmware does not support this standby state.
+    Standby (S0 Low Power Idle)
+        The system firmware does not support this standby state.
+"""
+POWERCFG_NO_S3 = """The following sleep states are available on this system:
+    Hibernate
+
+The following sleep states are not available on this system:
+    Standby (S3)
+        The system firmware does not support this standby state.
+"""
+
+
+def idx(n):
+    return "  Current AC Power Setting Index: 0x%08x\n  Current DC Power Setting Index: 0x00000000\n" % n
+
+
+class DoctorTests(Base):
+    def run_with(self, task_xml=StatusDisableTests.XML, rtc=1, a=POWERCFG_A, hib=0):
+        def run(argv):
+            self.runs.append(argv)
+            exe = os.path.basename(argv[0]).lower()
+            assert os.path.isabs(argv[0])
+            if exe == "schtasks.exe":
+                return (0, task_xml, "") if task_xml else (1, "", "not found")
+            if argv[1:] == ["/a"]:
+                return 0, a, ""
+            if argv[-1] == "RTCWAKE":
+                return 0, idx(rtc), ""
+            if argv[-1] == "HIBERNATEIDLE":
+                return 0, idx(hib), ""
+            raise AssertionError(argv)
+        return {c["id"]: c for c in C.doctor_checks(run, force=True)}
+
+    def test_all_ok(self):
+        by = self.run_with()
+        self.assertEqual([c["status"] for c in by.values()], ["ok"] * 4)
+
+    def test_absent_without_config_and_not_forced(self):
+        self.assertEqual(C.doctor_checks(lambda a: self.fail("must not run")), [])
+
+    def test_configured_missing_task_fails(self):
+        self.cfg()
+        by = {c["id"]: c for c in C.doctor_checks(self._r(None))}
+        self.assertEqual(by["checkin_task"]["status"], "FAIL")
+
+    def _r(self, task_xml):
+        def run(argv):
+            if os.path.basename(argv[0]).lower() == "schtasks.exe":
+                return (0, task_xml, "") if task_xml else (1, "", "")
+            return 0, idx(1) if "RTCWAKE" in argv else (POWERCFG_A if argv[1:] == ["/a"] else idx(0)), ""
+        return run
+
+    def test_wake_to_run_off(self):
+        by = self.run_with(task_xml=StatusDisableTests.XML.replace("true", "false"))
+        self.assertEqual(by["checkin_task"]["status"], "FAIL")
+
+    def test_wake_timers_disabled_or_important_only(self):
+        self.assertEqual(self.run_with(rtc=0)["checkin_wake_timers"]["status"], "FAIL")
+        self.assertEqual(self.run_with(rtc=2)["checkin_wake_timers"]["status"], "FAIL")
+
+    def test_no_s3(self):
+        self.assertEqual(self.run_with(a=POWERCFG_NO_S3)["checkin_sleep"]["status"], "FAIL")
+
+    def test_modern_standby_warns(self):
+        a = "The following sleep states are available on this system:\n    Standby (S0 Low Power Idle) Network Connected\n"
+        self.assertEqual(self.run_with(a=a)["checkin_sleep"]["status"], "warn")
+
+    def test_hibernate_pitfall(self):
+        c = self.run_with(hib=1800)["checkin_hibernate"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("30 min", c["what"])
+
+    def test_read_only(self):
+        self.run_with()
+        for argv in self.runs:
+            self.assertNotIn("/setacvalueindex", argv)
+            self.assertNotIn("/Create", argv)
+            self.assertNotIn("/Delete", argv)
+
+
+if __name__ == "__main__":
+    unittest.main()

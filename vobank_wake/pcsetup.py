@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import winpaths
+from . import checkin, winpaths
 
 RULE_NAME = "vobank-wake-rdp-tailscale"
 RULE_DISPLAY = "vobank-wake RDP via Tailscale"
@@ -535,7 +535,7 @@ def _firewall_check(elev: str) -> Dict[str, Any]:
     return _chk("firewall", "ok", "RDP only reachable from the Tailscale range")
 
 
-def run_doctor() -> Dict[str, Any]:
+def run_doctor(checkin_mode: bool = False) -> Dict[str, Any]:
     """Run all read-only checks. Returns the report dict (also the --json shape)."""
     checks: List[Dict[str, Any]] = []
     info: Dict[str, Any] = {"adapter": None, "mac": None, "lan_ip": None,
@@ -650,6 +650,9 @@ def run_doctor() -> Dict[str, Any]:
         checks.append(_chk("logon_entry", "warn", "no logon entry that opens Visual Studio with the project",
                            "setup --project <folder> adds it"))
 
+    # check-in mode (Sleep + task, no device at home): shown when it is set up, or always with --checkin
+    checks.extend(checkin.doctor_checks(_run, force=checkin_mode))
+
     return {"windows": True, "admin": admin, "checks": checks, "info": info, "bios": list(BIOS_STEPS)}
 
 
@@ -674,6 +677,7 @@ def cmd_doctor(argv: List[str]) -> int:
     """``doctor [--json]``."""
     ap = argparse.ArgumentParser(prog="vobank_wake doctor")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--checkin", action="store_true", help="also check Sleep + check-in mode (no device at home)")
     ap.add_argument("--for-user", help=argparse.SUPPRESS)   # carried by the elevated command; not used here
     a = ap.parse_args(argv)
     if not _is_windows():
@@ -683,7 +687,7 @@ def cmd_doctor(argv: List[str]) -> int:
         else:
             print(msg)
         return 0
-    rep = run_doctor()
+    rep = run_doctor(a.checkin)
     if a.json:
         print(json.dumps(rep, indent=2))
     else:

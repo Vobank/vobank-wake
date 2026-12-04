@@ -1,0 +1,685 @@
+"""Check-in mode: wake a sleeping PC without any always-on device at home.
+
+The PC is put to Sleep (S3 / S0ix), not shut down.  A per-user Task Scheduler task wakes it every N minutes
+(``WakeToRun``, RTC timer), runs ``checkin run``, which asks a small mailbox (ntfy.sh, or your own ntfy server)
+whether the phone left the wake word there.  If yes, the PC is kept awake for a few hours; if not, the process
+exits at once and Windows puts the PC back to sleep.  The topic and the wake word are the secret: whoever has them
+can only wake the PC (Remote Desktop still needs Tailscale and the Windows password).
+
+Standard library only.  Tests replace :func:`_run`, :func:`_http_get`, :func:`_http_post`,
+:func:`_set_execution_state`, :func:`_sleep`, :func:`_monotonic` and :func:`data_dir` (the seams); they never create
+a real task and never reach the network.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape
+
+from . import winpaths
+
+TASK_NAME = "vobank-wake-checkin"
+DEFAULT_SERVER = "https://ntfy.sh"
+DEFAULT_EVERY = 10
+MIN_EVERY, MAX_EVERY = 5, 60
+DEFAULT_STAY = 3.0
+MIN_STAY, MAX_STAY = 0.5, 12.0
+FIRST_POLL_WINDOW = "15m"        # when no message was handled yet: only look this far back
+HTTP_TIMEOUT = 10
+RESPONSE_CAP = 256 * 1024        # bytes read from the mailbox; more is refused
+NET_RETRY_SECONDS = 45           # the network may not be up right after a wake
+NET_RETRY_STEP = 5
+ACK_TEXT = "PC is awake"
+LOG_LIMIT = 200 * 1024
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+_TOPIC_RE = re.compile(r"vw-[A-Za-z0-9_-]{20,80}")
+_WORD_RE = re.compile(r"[A-Za-z0-9_-]{8,80}")
+
+
+class CheckinError(Exception):
+    """A user-facing failure (bad option, mailbox unreachable, schtasks refused)."""
+
+
+# --------------------------------------------------------------------------- seams
+
+def data_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "vobank-wake")
+
+
+def config_path() -> str:
+    return os.path.join(data_dir(), "checkin.json")
+
+
+def log_path() -> str:
+    return os.path.join(data_dir(), "checkin.log")
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _run(argv: List[str]) -> Tuple[int, str, str]:
+    """Runs a system command (argv[0] absolute, from winpaths).  rc 127 = missing, 124 = timeout."""
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=60, env=winpaths.clean_env())
+    except FileNotFoundError as e:
+        return 127, "", str(e)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except OSError as e:
+        return 126, "", str(e)
+
+    def dec(b: bytes) -> str:
+        for enc in ("utf-8", "utf-16"):
+            try:
+                if enc == "utf-16" and not b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                    continue
+                return b.decode(enc)
+            except UnicodeDecodeError:
+                pass
+        return b.decode("cp437", "replace")
+    return p.returncode, dec(p.stdout), dec(p.stderr)
+
+
+class _HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.URLError("refusing a redirect to a non-HTTPS address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get(url: str, timeout: float = HTTP_TIMEOUT, cap: int = RESPONSE_CAP) -> bytes:
+    """GET with TLS verification (default context), a timeout and a size cap; raises CheckinError."""
+    if not url.lower().startswith("https://"):
+        raise CheckinError("only https:// addresses are used")
+    opener = urllib.request.build_opener(_HttpsOnly)
+    req = urllib.request.Request(url, headers={"User-Agent": "vobank-wake-checkin"})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(cap + 1)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise CheckinError("mailbox unreachable: %s" % e)
+    if len(data) > cap:
+        raise CheckinError("mailbox answer is larger than %d bytes; ignored" % cap)
+    return data
+
+
+def _http_post(url: str, text: str, timeout: float = HTTP_TIMEOUT) -> None:
+    if not url.lower().startswith("https://"):
+        raise CheckinError("only https:// addresses are used")
+    opener = urllib.request.build_opener(_HttpsOnly)
+    req = urllib.request.Request(url, data=text.encode("utf-8"), method="POST",
+                                 headers={"User-Agent": "vobank-wake-checkin"})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            r.read(RESPONSE_CAP)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise CheckinError("could not publish: %s" % e)
+
+
+def _set_execution_state(flags: int) -> int:
+    """SetThreadExecutionState (the thread that calls it must stay alive for the request to hold)."""
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))  # type: ignore[attr-defined]
+    except Exception:
+        return 0
+
+
+# --------------------------------------------------------------------------- config / log
+
+def new_topic() -> str:
+    t = "vw-" + re.sub(r"[^A-Za-z0-9_-]", "", secrets.token_urlsafe(24))
+    return t
+
+
+def new_word() -> str:
+    return "wake-" + re.sub(r"[^A-Za-z0-9_-]", "", secrets.token_urlsafe(12))
+
+
+def check_server(server: str) -> str:
+    s = (server or "").strip().rstrip("/")
+    u = urllib.parse.urlsplit(s)
+    if u.scheme != "https" or not u.hostname or u.query or u.fragment or u.username or u.password:
+        raise CheckinError("--server must be a plain https:// address, e.g. https://ntfy.example.org")
+    return s
+
+
+def load_config() -> Optional[Dict[str, Any]]:
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise CheckinError("cannot read %s: %s" % (config_path(), e))
+    if (not isinstance(cfg, dict) or not isinstance(cfg.get("topic"), str) or not _TOPIC_RE.fullmatch(cfg["topic"])
+            or not isinstance(cfg.get("word"), str) or not _WORD_RE.fullmatch(cfg["word"])):
+        raise CheckinError("%s is damaged; run `checkin enable --rotate`" % config_path())
+    cfg["server"] = check_server(cfg.get("server") or DEFAULT_SERVER)
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    os.makedirs(data_dir(), exist_ok=True)
+    tmp = config_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, config_path())
+
+
+def log(line: str) -> None:
+    """Append a timestamped line to checkin.log (trimmed to its tail when it grows); never raises."""
+    try:
+        os.makedirs(data_dir(), exist_ok=True)
+        p = log_path()
+        if os.path.exists(p) and os.path.getsize(p) > LOG_LIMIT:
+            with open(p, "rb") as f:
+                f.seek(-LOG_LIMIT // 2, os.SEEK_END)
+                tail = f.read()
+            with open(p, "wb") as f:
+                f.write(tail[tail.find(b"\n") + 1:])
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_now()))
+        with open(p, "a", encoding="utf-8", newline="\n") as f:
+            f.write("%s %s\n" % (stamp, line))
+    except OSError:
+        pass
+
+
+def mask(topic: str) -> str:
+    return topic if len(topic) < 12 else "%s...%s" % (topic[:5], topic[-3:])
+
+
+# --------------------------------------------------------------------------- the task
+
+def package_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def python_for_task() -> str:
+    """The running interpreter; pythonw.exe next to it when present (no console window every N minutes)."""
+    exe = os.path.abspath(sys.executable)
+    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return w if os.path.basename(exe).lower() == "python.exe" and os.path.exists(w) else exe
+
+
+def _iso_hours(stay: float) -> str:
+    minutes = int(round((stay + 1) * 60))     # the hold plus an hour of slack
+    return "PT%dH%dM" % divmod(minutes, 60)
+
+
+def build_task_xml(python: str, workdir: str, every: int, stay: float, user: Optional[str],
+                   start: Optional[str] = None) -> str:
+    """Task Scheduler XML: every ``every`` minutes while the user is logged on (no password), wakes the PC."""
+    start = start or time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(_now()))
+    uid = "      <UserId>%s</UserId>\n" % escape(user) if user else ""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>vobank-wake check-in: wakes the PC and looks for the phone's wake word</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT{int(every)}M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>{start}</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+{uid}      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>true</WakeToRun>
+    <ExecutionTimeLimit>{_iso_hours(stay)}</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(python)}</Command>
+      <Arguments>-E -s -m vobank_wake checkin run</Arguments>
+      <WorkingDirectory>{escape(workdir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def schtasks_create_argv(xml_path: str) -> List[str]:
+    return [winpaths.system_exe("schtasks.exe"), "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"]
+
+
+def schtasks_delete_argv() -> List[str]:
+    return [winpaths.system_exe("schtasks.exe"), "/Delete", "/TN", TASK_NAME, "/F"]
+
+
+def schtasks_query_argv() -> List[str]:
+    return [winpaths.system_exe("schtasks.exe"), "/Query", "/TN", TASK_NAME, "/XML"]
+
+
+def task_info(run=None) -> Tuple[bool, Optional[bool], Optional[int]]:
+    """(task present, WakeToRun on, interval minutes) from the task's own XML."""
+    rc, out, _ = (run or _run)(schtasks_query_argv())
+    if rc != 0 or "<Task" not in out:
+        return False, None, None
+    wake = re.search(r"<WakeToRun>\s*(\w+)\s*</WakeToRun>", out)
+    iv = re.search(r"<Interval>\s*PT(?:(\d+)H)?(?:(\d+)M)?\s*</Interval>", out)
+    minutes = (int(iv.group(1) or 0) * 60 + int(iv.group(2) or 0)) if iv else None
+    return True, (wake.group(1).lower() == "true") if wake else False, minutes
+
+
+# --------------------------------------------------------------------------- mailbox
+
+def poll_url(cfg: Dict[str, Any]) -> str:
+    since = cfg.get("last_id") or FIRST_POLL_WINDOW
+    return "%s/%s/json?poll=1&since=%s" % (cfg["server"], cfg["topic"], urllib.parse.quote(str(since), safe=""))
+
+
+def publish_url(cfg: Dict[str, Any]) -> str:
+    return "%s/%s" % (cfg["server"], cfg["topic"])
+
+
+def phone_url(cfg: Dict[str, Any]) -> str:
+    return "%s/%s/publish?message=%s" % (cfg["server"], cfg["topic"], urllib.parse.quote(cfg["word"], safe=""))
+
+
+def parse_messages(body: bytes, word: str, last_id: Optional[str] = None,
+                   last_time: Optional[int] = None) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(newest wake message or None, newest message of any kind or None) from ntfy's JSON lines.
+
+    Bad lines, non-message events and other texts are ignored.  A wake message counts only when its text equals the
+    wake word exactly and it is not the already handled one (same id) nor older than it."""
+    wake = newest = None
+    for raw in body.decode("utf-8", "replace").splitlines():
+        try:
+            m = json.loads(raw)
+        except ValueError:
+            continue
+        if (not isinstance(m, dict) or m.get("event") != "message" or not isinstance(m.get("id"), str)
+                or not isinstance(m.get("time"), int) or isinstance(m.get("time"), bool)
+                or not isinstance(m.get("message"), str)):
+            continue
+        if newest is None or m["time"] >= newest["time"]:
+            newest = m
+        if m["message"] != word or m["id"] == last_id or (last_time is not None and m["time"] < last_time):
+            continue
+        if wake is None or m["time"] >= wake["time"]:
+            wake = m
+    return wake, newest
+
+
+def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One mailbox read; updates last_id/last_msg_time in ``cfg`` (caller saves); returns the wake message."""
+    body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
+    wake, newest = parse_messages(body, cfg["word"], cfg.get("last_id"), cfg.get("last_msg_time"))
+    if newest is not None:
+        cfg["last_id"], cfg["last_msg_time"] = newest["id"], newest["time"]
+    return wake
+
+
+def poll_with_retry(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Like poll_once, but while the network is still coming up after a wake retries for ~45 s."""
+    t0 = _monotonic()
+    while True:
+        try:
+            return poll_once(cfg)
+        except CheckinError:
+            if _monotonic() - t0 + NET_RETRY_STEP > NET_RETRY_SECONDS:
+                raise
+            _sleep(NET_RETRY_STEP)
+
+
+def publish(cfg: Dict[str, Any], text: str) -> None:
+    _http_post(publish_url(cfg), text)
+
+
+# --------------------------------------------------------------------------- keep awake
+
+def keep_awake(hours: float) -> None:
+    """Hold SYSTEM_REQUIRED for ``hours`` in this thread, then release it."""
+    if hours <= 0:
+        return
+    _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+    try:
+        end = _monotonic() + hours * 3600
+        while True:
+            left = end - _monotonic()
+            if left <= 0:
+                break
+            _sleep(min(60.0, left))
+    finally:
+        _set_execution_state(ES_CONTINUOUS)
+
+
+def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
+    """One check-in.  Returns "woke", "nothing" or "error".  ``stay`` overrides the stored hours (0: no hold)."""
+    hours = float(cfg.get("stay", DEFAULT_STAY)) if stay is None else stay
+    cfg["last_check"] = int(_now())
+    try:
+        wake = poll_with_retry(cfg)
+    except CheckinError as e:
+        cfg["last_error"] = str(e)
+        save_config(cfg)
+        log("check failed: %s" % e)
+        return "error"
+    cfg.pop("last_error", None)
+    if wake is None:
+        save_config(cfg)
+        log("no wake word")
+        return "nothing"
+    cfg["last_wake"] = int(_now())
+    save_config(cfg)           # remember the message BEFORE holding, so a crash cannot replay it
+    log("wake word received (message %s); keeping the PC awake for %s h" % (wake["id"], hours))
+    try:
+        publish(cfg, ACK_TEXT)
+    except CheckinError as e:
+        log("acknowledgement not sent: %s" % e)
+    keep_awake(hours)
+    log("stay period over")
+    return "woke"
+
+
+# --------------------------------------------------------------------------- doctor
+
+def _chk(cid: str, status: str, what: str, fix: Optional[str] = None) -> Dict[str, Any]:
+    return {"id": cid, "status": status, "what": what, "fix": fix}
+
+
+def _ac_index(text: str) -> Optional[int]:
+    m = re.search(r"Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)", text)
+    return int(m.group(1), 16) if m else None
+
+
+def sleep_states(text: str) -> Tuple[List[str], List[str]]:
+    """(available, unavailable) sleep state names from ``powercfg /a`` (English or Russian output keeps the
+    "(S3)" / "(S0 Low Power Idle)" / "Hibernate" tokens; we look at those only)."""
+    avail: List[str] = []
+    other: List[str] = []
+    cur = avail
+    for line in text.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if "not available" in low or "недоступ" in low or "не поддерж" in low:
+            cur = other
+            continue
+        if re.search(r"\(S[0-5]\b|\bhibernate\b|\bгибернац", s, re.I) and not low.startswith(("the following", "следующие")):
+            cur.append(s)
+    return avail, other
+
+
+def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
+    """Read-only checks for check-in mode.  Without ``force`` they appear only when check-in is set up."""
+    run = run or _run
+    try:
+        cfg = load_config()
+    except CheckinError as e:
+        return [_chk("checkin_config", "FAIL", str(e), "run: checkin enable --rotate")]
+    if cfg is None and not force:
+        return []
+    out: List[Dict[str, Any]] = []
+    present, wake, minutes = task_info(run)
+    if not present:
+        out.append(_chk("checkin_task", "FAIL" if cfg else "warn", "the check-in task is not present",
+                        "run: vobank-wake checkin enable"))
+    elif not wake:
+        out.append(_chk("checkin_task", "FAIL", "the check-in task does not have 'Wake the computer to run this task'",
+                        "run: vobank-wake checkin enable (recreates it)"))
+    else:
+        out.append(_chk("checkin_task", "ok", "check-in task present, wakes the PC every %s min" % (minutes or "?")))
+    pc = winpaths.system_exe("powercfg.exe")
+    rc, txt, _ = run([pc, "/q", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE"])
+    idx = _ac_index(txt) if rc == 0 else None
+    if idx is None:
+        out.append(_chk("checkin_wake_timers", "warn", "could not read the wake-timer setting",
+                        "run: powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE"))
+    elif idx == 1:
+        out.append(_chk("checkin_wake_timers", "ok", "wake timers are allowed on AC power"))
+    else:
+        out.append(_chk("checkin_wake_timers", "FAIL",
+                        "wake timers are %s on AC power" % ("important-only" if idx == 2 else "disabled"),
+                        "run: powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1 "
+                        "& powercfg /setactive SCHEME_CURRENT"))
+    rc, txt, _ = run([pc, "/a"])
+    if rc != 0:
+        out.append(_chk("checkin_sleep", "warn", "could not read the available sleep states", "run: powercfg /a"))
+    else:
+        avail, _ = sleep_states(txt)
+        joined = " ".join(avail)
+        if re.search(r"\(S3\)", joined):
+            out.append(_chk("checkin_sleep", "ok", "Sleep (S3) is available"))
+        elif re.search(r"S0 Low Power Idle", joined, re.I):
+            out.append(_chk("checkin_sleep", "warn", "only modern standby (S0 low power idle) is available; "
+                            "timer wake usually works but test it", "run: vobank-wake checkin test, then sleep the PC"))
+        else:
+            out.append(_chk("checkin_sleep", "FAIL", "no Sleep state is available (only hibernate or none)",
+                            "enable S3 / 'Sleep' in the BIOS, or use a device at home"))
+    rc, txt, _ = run([pc, "/q", "SCHEME_CURRENT", "SUB_SLEEP", "HIBERNATEIDLE"])
+    hib = _ac_index(txt) if rc == 0 else None
+    if hib:
+        out.append(_chk("checkin_hibernate", "warn",
+                        "the PC turns Sleep into hibernate after %d min on AC (a hibernated PC may not wake on a timer)"
+                        % max(1, hib // 60),
+                        "run: powercfg /change hibernate-timeout-ac 0"))
+    elif hib == 0:
+        out.append(_chk("checkin_hibernate", "ok", "Sleep does not turn into hibernate on AC"))
+    return out
+
+
+# --------------------------------------------------------------------------- commands
+
+def _every(v: str) -> int:
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("minutes must be a whole number")
+    if not MIN_EVERY <= n <= MAX_EVERY:
+        raise argparse.ArgumentTypeError("--every must be %d..%d minutes" % (MIN_EVERY, MAX_EVERY))
+    return n
+
+
+def _stay(v: str) -> float:
+    try:
+        n = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError("hours must be a number")
+    if not 0 <= n <= MAX_STAY or 0 < n < MIN_STAY:
+        raise argparse.ArgumentTypeError("--stay must be %g..%g hours" % (MIN_STAY, MAX_STAY))
+    return n
+
+
+def _current_user() -> Optional[str]:
+    u = os.environ.get("USERNAME")
+    d = os.environ.get("USERDOMAIN")
+    return ("%s\\%s" % (d, u) if d else u) if u else None
+
+
+def print_button(cfg: Dict[str, Any], out=None) -> None:
+    from . import qr
+    out = out or sys.stdout
+    url = phone_url(cfg)
+    print("\nPhone button (a secret, like a password; anyone with it can wake your PC, nothing more):", file=out)
+    print("  " + url + "\n", file=out)
+    try:
+        qr.print_qr(url, out)
+    except Exception as e:                      # a QR is a convenience only
+        print("(QR not shown: %s)" % e, file=out)
+    print("\nOn the phone: scan the code or open the link in Chrome (the page says the message was sent), then "
+          "Chrome menu ⋮ -> Add to Home screen, name it 'Turn on PC'.\n"
+          "Put the PC to Sleep (not Shut down). It checks the mailbox every %s min, so wake-up takes up to that long.\n"
+          "To see the PC's answer open %s/%s on the phone." % (cfg["every"], cfg["server"], cfg["topic"]), file=out)
+
+
+def cmd_enable(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="vobank_wake checkin enable")
+    ap.add_argument("--every", type=_every, default=None, help="minutes between check-ins, 5..60 (default 10)")
+    ap.add_argument("--stay", type=_stay, default=None, help="hours to keep the PC awake after a wake (default 3)")
+    ap.add_argument("--server", default=None, help="your own ntfy server (https URL); default https://ntfy.sh")
+    ap.add_argument("--rotate", action="store_true", help="new topic and wake word (the old phone button stops working)")
+    a = ap.parse_args(argv)
+    try:
+        cfg = load_config()
+        if cfg is None or a.rotate:
+            cfg = {"topic": new_topic(), "word": new_word(), "server": DEFAULT_SERVER}
+        if a.server:
+            cfg["server"] = check_server(a.server)
+        if a.every is not None or "every" not in cfg:
+            cfg["every"] = a.every or DEFAULT_EVERY
+        if a.stay is not None or "stay" not in cfg:
+            cfg["stay"] = DEFAULT_STAY if a.stay is None else a.stay
+        save_config(cfg)
+        xml = build_task_xml(python_for_task(), package_root(), cfg["every"], float(cfg["stay"]), _current_user())
+        xml_path = os.path.join(data_dir(), "checkin-task.xml")
+        with open(xml_path, "w", encoding="utf-16", newline="\r\n") as f:
+            f.write(xml)
+        try:
+            rc, out, err = _run(schtasks_create_argv(xml_path))
+        finally:
+            try:
+                os.remove(xml_path)
+            except OSError:
+                pass
+        if rc != 0:
+            raise CheckinError("schtasks could not create the task: %s" % ((err or out).strip() or "rc %d" % rc))
+    except CheckinError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    log("check-in enabled every %s min, stay %s h, server %s" % (cfg["every"], cfg["stay"], cfg["server"]))
+    print("Check-in task created: every %s min, wakes the PC from Sleep, keeps it awake %s h after a wake word."
+          % (cfg["every"], cfg["stay"]))
+    print_button(cfg)
+    return 0
+
+
+def cmd_run(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="vobank_wake checkin run")
+    ap.add_argument("--stay", type=_stay, default=None, help="hours to keep the PC awake (default: the stored value)")
+    a = ap.parse_args(argv)
+    try:
+        cfg = load_config()
+    except CheckinError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if cfg is None:
+        print("error: check-in is not set up; run `checkin enable`", file=sys.stderr)
+        return 2
+    return 1 if run_check(cfg, a.stay) == "error" else 0
+
+
+def _ts(v: Any) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v)) if isinstance(v, (int, float)) else "never"
+
+
+def cmd_status(argv: List[str]) -> int:
+    argparse.ArgumentParser(prog="vobank_wake checkin status").parse_args(argv)
+    try:
+        cfg = load_config()
+    except CheckinError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    present, wake, minutes = task_info()
+    if cfg is None:
+        print("check-in: not set up (no %s)" % config_path())
+        print("task: %s" % ("present (but no config)" if present else "absent"))
+        return 0
+    print("server: %s" % cfg["server"])
+    print("topic:  %s (masked)" % mask(cfg["topic"]))
+    print("task:   %s" % (("present, every %s min, wakes the PC: %s" % (minutes or "?", "yes" if wake else "NO"))
+                          if present else "absent (run `checkin enable`)"))
+    print("stay:   %s h" % cfg.get("stay", DEFAULT_STAY))
+    print("last check: %s" % _ts(cfg.get("last_check")))
+    print("last wake:  %s" % _ts(cfg.get("last_wake")))
+    if cfg.get("last_error"):
+        print("last error: %s" % cfg["last_error"])
+    return 0
+
+
+def cmd_disable(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="vobank_wake checkin disable")
+    ap.add_argument("--forget", action="store_true", help="also delete checkin.json (topic and wake word)")
+    a = ap.parse_args(argv)
+    present, _, _ = task_info()
+    if present:
+        rc, out, err = _run(schtasks_delete_argv())
+        if rc != 0:
+            print("error: schtasks could not delete the task: %s" % ((err or out).strip() or "rc %d" % rc),
+                  file=sys.stderr)
+            return 2
+        print("Check-in task deleted.")
+        log("check-in disabled")
+    else:
+        print("The check-in task was not present.")
+    if a.forget:
+        try:
+            os.remove(config_path())
+            print("Topic and wake word deleted (the old phone button no longer works).")
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+    else:
+        print("Topic and wake word kept in %s (use --forget to delete)." % config_path())
+    return 0
+
+
+def cmd_test(argv: List[str]) -> int:
+    argparse.ArgumentParser(prog="vobank_wake checkin test").parse_args(argv)
+    try:
+        cfg = load_config()
+        if cfg is None:
+            raise CheckinError("check-in is not set up; run `checkin enable`")
+        publish(cfg, cfg["word"])
+    except CheckinError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print("Published the wake word; checking the mailbox ...")
+    res = run_check(cfg, stay=0)
+    if res == "woke":
+        print("OK: the loop works (publish -> mailbox -> check). The real task does the same every %s min." % cfg["every"])
+        return 0
+    print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
+          file=sys.stderr)
+    return 1
+
+
+def main(argv: List[str]) -> int:
+    cmds = {"enable": cmd_enable, "run": cmd_run, "status": cmd_status, "disable": cmd_disable, "test": cmd_test}
+    if not argv or argv[0] not in cmds:
+        print("usage: checkin {enable [--every 5..60] [--stay H] [--server URL] [--rotate] | run [--stay H] | status | "
+              "disable [--forget] | test}")
+        return 2
+    return cmds[argv[0]](list(argv[1:]))

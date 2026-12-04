@@ -15,6 +15,7 @@ commands:
   undo     restore what setup changed
   wake     send a Wake-on-LAN magic packet:  wake --mac MAC [--broadcast ADDR] [--count 3]
   relay    always-on helper:  relay init|serve|status|rotate ...
+  checkin  no device at home: Sleep + check-in:  checkin enable|run|status|disable|test ...
 """
 
 
@@ -54,6 +55,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return pcsetup.main([cmd] + rest)
     if cmd == "wake":
         return _wake(rest)
+    if cmd == "checkin":
+        from vobank_wake import checkin
+        return checkin.main(rest)
     if cmd == "relay":
         from vobank_wake import relay
         return relay.main(rest)

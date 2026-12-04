@@ -141,6 +141,9 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.sys = FakeSystem()
+        p = mock.patch.object(P.checkin, "data_dir", return_value=os.path.join(self.tmp.name, "nodata"))
+        p.start()
+        self.addCleanup(p.stop)
         self.reg = FakeReg({
             ("HKLM", P.POWER_KEY, "HiberbootEnabled"): 1,
             ("HKLM", P.TS_KEY, "fDenyTSConnections"): 1,

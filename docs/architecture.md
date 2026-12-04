@@ -103,6 +103,26 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
    served by the PC, so the button lives in the APK's local page / a saved link to the relay page — nothing depends on
    the PC being up.
 
+## Check-in mode (no device at home)
+For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py`, stdlib only.
+- `checkin enable` writes `%LOCALAPPDATA%\vobank-wake\checkin.json` (server, topic `vw-`+24 random bytes urlsafe,
+  wake word, every, stay, last message id/time, last check/wake) and creates a per-user Task Scheduler task with
+  `<System32>\schtasks.exe /Create /XML` (XML generated here: TimeTrigger repeating every N min, `WakeToRun`, battery
+  flags off, `IgnoreNew`, InteractiveToken + LeastPrivilege: only while the user is logged on, no password, no admin).
+  Command: `<python(w)> -E -s -m vobank_wake checkin run`, working dir = plugin folder, all paths absolute.
+  ExecutionTimeLimit is stay + 1 h (not 5 min): the process itself holds the PC awake after a wake, and a shorter
+  limit would kill it; `IgnoreNew` skips the repetitions that fall inside the hold.
+- `checkin run`: GET `<server>/<topic>/json?poll=1&since=<last id | 15m>` (https only, 10 s timeout, TLS verified, no
+  redirect to http, 256 KiB cap, retries for ~45 s while the network comes up). A message whose text equals the word
+  exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
+  posted, `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` is held for `stay` hours, then released. No
+  match: exit at once, Windows returns the PC to sleep after its unattended timeout (~2 min).
+- `doctor` adds `checkin_*` checks (task + WakeToRun, `powercfg /q SCHEME_CURRENT SUB_SLEEP RTCWAKE` AC = 1,
+  `powercfg /a` has S3 or S0 low power idle, hibernate-after on AC) when check-in is configured or with `--checkin`.
+- Threat model: the topic is the secret and only wakes the PC; RDP still needs Tailscale and the Windows password.
+  ntfy.sh sees the topic and the polling (self-host with `--server`). Seams for tests: `_run`, `_http_get`,
+  `_http_post`, `_set_execution_state`, `_sleep`, `_monotonic`, `data_dir`.
+
 ## Security
 - No open ports to the internet anywhere: the relay binds to Tailscale; RDP only from Tailscale.
 - The relay can only send a magic packet and report up/down: the worst a stolen phone does is turn the PC on.
