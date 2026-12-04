@@ -344,6 +344,31 @@ class RunTests(Base):
             self.assertEqual(C.run_check(c), "nothing")
         self.assertEqual(self.posts, [])               # no acknowledgement either
 
+    def test_plain_disable_during_a_poll_prevents_the_hold(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        real_get = C._http_get
+
+        def get_and_disable(*a, **k):
+            C.save_config(dict(C.load_config(), disabled=True))   # what `checkin disable` writes
+            return real_get(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get_and_disable),                 mock.patch.object(C, "keep_awake", side_effect=AssertionError("must not hold")):
+            self.assertEqual(C.run_check(c), "nothing")
+
+    def test_save_retries_a_briefly_blocked_rename(self):
+        c = self.cfg()
+        calls = []
+        real = os.replace
+
+        def flaky(a, b):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(5, "Access is denied")
+            return real(a, b)
+        with mock.patch.object(C.os, "replace", side_effect=flaky):
+            C.save_config(dict(c, every=15))
+        self.assertEqual(C.load_config()["every"], 15)
+
     def test_forget_during_a_poll_is_not_undone(self):
         c = self.cfg()
         self.body = b""

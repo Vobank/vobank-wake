@@ -333,6 +333,8 @@ def validate_config(cfg: Any) -> Dict[str, Any]:
     for k in ("last_id", "last_error"):
         if k in cfg and not isinstance(cfg[k], str):
             bad(k, "text")
+    if "disabled" in cfg and not isinstance(cfg["disabled"], bool):
+        bad("disabled", "true or false")
     for k in ("last_check", "last_wake", "last_msg_time", "baseline_time", "clock_offset"):
         if k in cfg and not _num(cfg[k]):
             bad(k, "a number")
@@ -358,7 +360,15 @@ def save_config(cfg: Dict[str, Any]) -> None:
         json.dump(cfg, f, indent=2)
         f.flush()
         os.fsync(f.fileno())   # a power cut right after a check must not leave an empty file
-    os.replace(tmp, config_path())
+    for attempt in range(20):   # Windows refuses the rename while another process has the file open (status, test)
+        try:
+            os.replace(tmp, config_path())
+            return
+        except PermissionError as e:
+            if attempt == 19:
+                log("could not save %s: %s" % (config_path(), e))
+                raise CheckinError("could not save %s: %s" % (config_path(), e))
+            _sleep(0.1)
 
 
 POLL_FIELDS = ("last_id", "last_msg_time", "last_check", "last_error", "last_wake", "clock_offset", "baseline_time",
@@ -373,7 +383,8 @@ def save_poll_state(cfg: Dict[str, Any]) -> bool:
         cur = load_config()
     except CheckinError:
         return False
-    if cur is None or cur.get("topic") != cfg.get("topic") or cur.get("word") != cfg.get("word"):
+    if (cur is None or cur.get("topic") != cfg.get("topic") or cur.get("word") != cfg.get("word")
+            or cur.get("disabled")):
         return False
     # the mailbox position and the floor only move forward: `checkin test` (or another check) may have advanced them
     # meanwhile, and an older copy must not bring an already handled or ignored message back
@@ -1003,6 +1014,7 @@ def cmd_enable(argv: List[str]) -> int:
             cfg["stay"] = DEFAULT_STAY if a.stay is None else a.stay
         cfg.pop("baseline_time", None)
         cfg.pop("baseline_source", None)
+        cfg.pop("disabled", None)
         try:
             poll_once(cfg)          # baseline: whatever is in the mailbox now is not a wake request
         except CheckinError:
@@ -1047,6 +1059,9 @@ def cmd_run(argv: List[str]) -> int:
     if cfg is None:
         print("error: check-in is not set up; run `checkin enable`", file=sys.stderr)
         return 2
+    if cfg.get("disabled"):
+        log("check-in is disabled; nothing to do")
+        return 0
     return 1 if run_check(cfg, a.stay) == "error" else 0
 
 
@@ -1118,6 +1133,13 @@ def cmd_disable(argv: List[str]) -> int:
             print("error: %s" % e, file=sys.stderr)
             return 2
     else:
+        try:
+            cur = load_config()
+            if cur is not None:
+                cur["disabled"] = True   # a check polling right now sees this and does not hold
+                save_config(cur)
+        except (CheckinError, OSError):
+            pass
         print("Topic and wake word kept in %s (use --forget to delete)." % config_path())
     return 0
 
