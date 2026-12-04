@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vobank-wake"
+version = "0.1.0"
+description = "Turn a powered-off PC on from anywhere: Wake-on-LAN relay and Windows setup helper (standard library only)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+vobank-wake = "vobank_wake.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["vobank_wake*"]
+
+[tool.setuptools.package-data]
+vobank_wake = ["web/*"]

@@ -4,7 +4,8 @@ Runs on Linux, Termux, macOS or Windows with the standard library only. It binds
 (never to the open internet), serves a one-button web page, and answers two signed API calls:
 
     GET  /api/status -> {"pc": "up"|"down", "since": <unix time>, ...}   (TCP connect to the PC's RDP port)
-    POST /api/wake   -> {"sent": true}                                   (3 magic packets, 1 s apart)
+    POST /api/wake   -> {"sent": true}  (3 magic packets, 1 s apart; the first goes out before the reply,
+                        a failed first send answers 502 {"sent": false, "error": ...})
 
 Request signing is exactly autopilot-remote's scheme (autopilot_remote.py in claude-code-autopilot, `Remote.verify`,
 `signature_h`, `reply_signature`; client side web/sign.js, copied into web/): headers X-AR-Time, X-AR-Nonce,
@@ -23,6 +24,7 @@ The relay never runs commands from requests and never starts a shell.
 import argparse
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -52,7 +54,9 @@ WAKE_LIMIT = 6          # wakes ...
 WAKE_WINDOW = 600       # ... per 10 minutes
 STATUS_CACHE = 3.0      # seconds
 STATUS_TIMEOUT = 1.5    # seconds for the TCP connect
-REQUEST_TIMEOUT = 15
+REQUEST_TIMEOUT = 5      # seconds a client may take to send its request (slowloris)
+MAX_CONNECTIONS = 16    # simultaneous connections; further ones are closed at once
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 STATIC = {
@@ -129,6 +133,10 @@ def reply_signature(secret: str, nonce: str, status: int, body: bytes) -> str:
 
 
 # ------------------------------------------------------------------------------------------- relay state
+class WakeError(Exception):
+    """The wake packet could not be sent."""
+
+
 class Relay:
     """Everything the HTTP handler needs: secret, target PC, nonce memory, rate limit, status cache, wake log.
 
@@ -157,10 +165,18 @@ class Relay:
         self._status: Optional[Dict[str, Any]] = None
         self._status_at = 0.0
 
-    @staticmethod
-    def _default_wake(mac: bytes, broadcast: str) -> None:
-        # Three packets, 1 s apart: in a thread so the phone gets its answer at once.
-        threading.Thread(target=magic.send_magic, args=(mac, broadcast), daemon=True).start()
+    def _default_wake(self, mac: bytes, broadcast: str) -> None:
+        """First packet now (an OSError reaches the caller, who answers 502); the other two, 1 s apart, in a thread
+        so the phone gets its answer at once. Failures of the later packets are logged."""
+        magic.send_magic(mac, broadcast, count=1, interval=0)
+
+        def rest() -> None:
+            time.sleep(1.0)
+            try:
+                magic.send_magic(mac, broadcast, count=2, interval=1.0)
+            except (OSError, ValueError) as e:
+                self._log_line(self.clock(), f"wake packets 2-3 failed: {e}")
+        threading.Thread(target=rest, daemon=True).start()
 
     @staticmethod
     def _tcp_up(host: str, port: int) -> bool:
@@ -194,6 +210,17 @@ class Relay:
                 self.nonces.popitem(last=False)
         return True
 
+    def signed_while_starting(self, method: str, path: str, headers: Any, body_sha: str, now: float) -> bool:
+        """A correctly signed request refused only because the relay has just (re)started: not a pairing problem
+        (autopilot-remote's `signed_while_starting`). Consumes no nonce."""
+        ts, nonce, sig = (headers.get(h, "") or "" for h in ("X-AR-Time", "X-AR-Nonce", "X-AR-Sig"))
+        if not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                and re.fullmatch(r"[0-9a-f]{64}", sig)):
+            return False
+        t = int(ts)
+        return (now - SIG_WINDOW <= t <= now + FUTURE_SKEW and t <= self.started + FUTURE_SKEW
+                and hmac.compare_digest(sig, signature_h(self.secret, method, path, ts, nonce, body_sha)))
+
     def status(self) -> Dict[str, Any]:
         """{"pc": "up"|"down", "since": t, "pc_host": ...}; a TCP connect to PC:3389, cached for 3 s."""
         now = self.clock()
@@ -209,7 +236,8 @@ class Relay:
             return dict(self._status)
 
     def try_wake(self, client: str) -> Optional[int]:
-        """Send the packets and log it. Returns None, or the seconds to wait when the rate limit is hit."""
+        """Send the packets and log it. Returns None, or the seconds to wait when the rate limit is hit.
+        Raises WakeError when the first packet could not be sent (logged; the attempt is not counted)."""
         now = self.clock()
         with self.lock:
             while self.wakes and now - self.wakes[0] > WAKE_WINDOW:
@@ -217,16 +245,26 @@ class Relay:
             if len(self.wakes) >= WAKE_LIMIT:
                 return max(1, int(WAKE_WINDOW - (now - self.wakes[0])) + 1)
             self.wakes.append(now)
-        self.wake_fn(self.mac, self.broadcast)
+        try:
+            self.wake_fn(self.mac, self.broadcast)
+        except (OSError, ValueError) as e:
+            with self.lock:
+                if now in self.wakes:
+                    self.wakes.remove(now)
+            self._log_line(now, f"wake from {client} FAILED: {e}")
+            raise WakeError(str(e)) from e
         self._log_wake(now, client)
         return None
 
     def _log_wake(self, now: float, client: str) -> None:
+        self._log_line(now, f"wake from {client}")
+
+    def _log_line(self, now: float, text: str) -> None:
         try:
             self.wake_log.parent.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
             with open(self.wake_log, "a", encoding="utf-8") as f:
-                f.write(f"{stamp} wake from {client}\n")
+                f.write(f"{stamp} {text}\n")
         except OSError:
             pass   # a full disk must not stop a wake
 
@@ -268,6 +306,10 @@ def make_handler(relay: Relay):
             if relay.verify(self.command, self.path, self.headers, body_sha, now):
                 return True
             self.close_connection = True
+            if relay.signed_while_starting(self.command, self.path, self.headers, body_sha, now):
+                return self._json(HTTPStatus.SERVICE_UNAVAILABLE,
+                                  {"error": "the relay has just started; try again in a few seconds",
+                                   "code": "just_started"}, {"Retry-After": str(FUTURE_SKEW + 1)}) or False
             reply: Dict[str, Any] = {"error": "not signed with this relay's secret: pair the app again",
                                      "code": "unauthorized"}
             nonce = self.headers.get("X-AR-Nonce", "") or ""
@@ -314,7 +356,11 @@ def make_handler(relay: Relay):
             body = self.rfile.read(length) if length else b""
             if len(body) != length or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), body_sha):
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "body does not match X-AR-Body"})
-            wait = relay.try_wake(self.client_address[0])
+            try:
+                wait = relay.try_wake(self.client_address[0])
+            except WakeError as e:
+                return self._json(HTTPStatus.BAD_GATEWAY, {"sent": False, "code": "send_failed",
+                                                           "error": f"could not send the wake packet: {e}"})
             if wait is not None:
                 return self._json(HTTPStatus.TOO_MANY_REQUESTS,
                                   {"error": "too many wakes; try again later", "code": "rate_limited",
@@ -332,11 +378,36 @@ def make_handler(relay: Relay):
     return Handler
 
 
-def make_server(relay: Relay, bind: str, port: int) -> ThreadingHTTPServer:
+class BoundedServer(ThreadingHTTPServer):
+    """A threading server that serves at most `max_connections` connections at once; an extra connection is closed
+    immediately, so idle or slow clients cannot pile up threads."""
+
+    daemon_threads = True
+
+    def __init__(self, addr: Any, handler: Any, max_connections: int = MAX_CONNECTIONS) -> None:
+        super().__init__(addr, handler)
+        self._slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+def make_server(relay: Relay, bind: str, port: int, max_connections: int = MAX_CONNECTIONS) -> ThreadingHTTPServer:
     """An HTTP server for `relay` on bind:port (port 0 picks a free one). Not started."""
-    srv = ThreadingHTTPServer((bind, port), make_handler(relay))
-    srv.daemon_threads = True
-    return srv
+    return BoundedServer((bind, port), make_handler(relay), max_connections)
 
 
 # ------------------------------------------------------------------------------------------- binding rules
@@ -344,8 +415,16 @@ class BindError(Exception):
     """The relay refuses to start on the requested address."""
 
 
-def tailscale_ipv4() -> Optional[str]:
-    """This device's Tailscale IPv4 from `tailscale ip -4` (fixed argv, no shell), or None."""
+def in_tailscale_range(ip: str) -> bool:
+    """True for an IPv4 address inside 100.64.0.0/10."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return a.version == 4 and a in TAILSCALE_NET
+
+
+def _tailscale_from_cli() -> Optional[str]:
     for exe in ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
                 r"C:\Program Files\Tailscale\tailscale.exe"):
         try:
@@ -353,28 +432,55 @@ def tailscale_ipv4() -> Optional[str]:
         except (OSError, subprocess.SubprocessError):
             continue
         line = (out.stdout or "").strip().splitlines()
-        if out.returncode == 0 and line and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", line[0].strip()):
+        if out.returncode == 0 and line and in_tailscale_range(line[0].strip()):
             return line[0].strip()
     return None
+
+
+def _tailscale_from_socket(sock_factory: Callable[..., Any] = socket.socket) -> Optional[str]:
+    """Without the CLI (Termux/Android): connect() a UDP socket to Tailscale's DNS address 100.100.100.100, which
+    sends no packet but makes the system pick the source address, and read that address back."""
+    try:
+        with sock_factory(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("100.100.100.100", 53))
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    return ip if in_tailscale_range(ip) else None
+
+
+def tailscale_ipv4() -> Optional[str]:
+    """This device's Tailscale IPv4: `tailscale ip -4` (fixed argv, no shell), else the UDP-socket trick; or None."""
+    return _tailscale_from_cli() or _tailscale_from_socket()
 
 
 def resolve_bind(bind: Optional[str], lan: bool, tailscale: Callable[[], Optional[str]] = tailscale_ipv4) -> str:
     """Decide the address to listen on, or raise BindError.
 
-    --bind ADDR uses ADDR, but 0.0.0.0 / :: need --lan. --lan alone means 0.0.0.0 (all interfaces: only for a
-    trusted LAN). With neither, the Tailscale IPv4 is used; without Tailscale the relay refuses to start.
+    Without --lan only an address inside 100.64.0.0/10 (Tailscale) or a loopback address is accepted; anything
+    else ("0", 0.0.0.0, ::, a LAN address, a host name) is refused. --lan allows any --bind address and, alone,
+    means 0.0.0.0 (all interfaces: only for a trusted LAN). With neither, the Tailscale IPv4 is used; without
+    Tailscale the relay refuses to start.
     """
     if bind:
-        if bind in ("0.0.0.0", "::", "") and not lan:
-            raise BindError("refusing to listen on all interfaces (0.0.0.0) without --lan; "
-                            "use the Tailscale address or pass --lan if you really mean your whole LAN")
+        if lan:
+            return bind
+        try:
+            addr = ipaddress.ip_address(bind)
+        except ValueError:
+            addr = None
+        if addr is None or not ((addr.version == 4 and addr in TAILSCALE_NET) or addr.is_loopback):
+            raise BindError(f"refusing to listen on {bind!r}: without --lan only a Tailscale address "
+                            "(100.64.0.0/10) or a loopback address is allowed; pass --lan if you really mean "
+                            "your whole local network")
         return bind
     if lan:
         return "0.0.0.0"
     ip = tailscale()
     if not ip:
-        raise BindError("Tailscale address not found (`tailscale ip -4` failed): install and sign in to Tailscale, "
-                        "or pass --bind ADDR (or --lan for your local network, which is less safe)")
+        raise BindError("Tailscale address not found (`tailscale ip -4` failed and no Tailscale interface answered): "
+                        "install and sign in to Tailscale, or pass --bind ADDR (or --lan for your local network, "
+                        "which is less safe)")
     return ip
 
 
@@ -390,7 +496,8 @@ def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) ->
     """Print the config facts, both pairing links and a text QR of the web link."""
     from . import qr
     out = out or sys.stdout
-    host = cfg.get("public_host") or "<tailscale-ip-of-this-device>"
+    detected = cfg.get("public_host") or tailscale_ipv4()   # looked up again on every `relay status`
+    host = detected or "<tailscale-ip-of-this-device>"
     links = pairing_links(host, int(cfg.get("port") or DEFAULT_PORT), cfg["secret"])
     print(f"Config:    {path or config_path()}", file=out)
     print(f"PC:        {cfg['mac']}  host {cfg.get('pc_host') or '(not set: status will show down)'}", file=out)
@@ -398,6 +505,12 @@ def print_pairing(cfg: Dict[str, Any], out=None, path: Optional[Path] = None) ->
     print("Pairing link (keep it private; it lets whoever has it turn your PC on):", file=out)
     print(f"  {links['web']}", file=out)
     print(f"  app: {links['app']}", file=out)
+    if not detected:
+        print("note: this device's Tailscale address was not found, so the links above hold a placeholder. Install and "
+              "sign in to Tailscale (Android: the Tailscale app), then run `relay status` again, or replace the "
+              "placeholder by hand / run `relay init --host <tailscale-ip>`. No QR is drawn for a placeholder.",
+              file=out)
+        return
     try:
         qr.print_qr(links["web"], out)
     except ValueError as e:

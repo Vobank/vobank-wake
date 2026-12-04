@@ -32,6 +32,11 @@ def sign_headers(method, path, body=b"", ts=None, nonce=None, secret=SECRET, now
     return h
 
 
+def mock_patch(obj, name, value):
+    from unittest import mock
+    return mock.patch.object(obj, name, value)
+
+
 class SigningVectors(unittest.TestCase):
     def test_known_vector(self):
         # Fixed inputs; the expected value is HMAC-SHA256 over "METHOD\nPATH\nTIME\nNONCE\nSHA256(BODY)".
@@ -190,9 +195,108 @@ class Endpoints(ServerCase):
         self.assertIn("default-src 'self'", hdr.get("Content-Security-Policy", "") or
                       self.call("GET", "/", signed=False)[1]["Content-Security-Policy"])
 
-    def test_started_check(self):
+    def test_just_started_is_distinct_from_unauthorized(self):
         self.relay.started = self.now   # a restart "now": requests signed within FUTURE_SKEW of it are refused
-        self.assertEqual(self.call("GET", "/api/status")[0], 401)
+        st, hdr, data, h = self.call("GET", "/api/status")
+        self.assertEqual(st, 503)
+        j = json.loads(data)
+        self.assertEqual(j["code"], "just_started")
+        self.assertIn("try again", j["error"])
+        self.assertEqual(hdr["Retry-After"], str(relay.FUTURE_SKEW + 1))
+        self.assertEqual(hdr["X-AR-Reply-Sig"], relay.reply_signature(SECRET, h["X-AR-Nonce"], 503, data))
+        # the nonce was not consumed, and a wrong signature is still a plain 401
+        st, _, data, _ = self.call("GET", "/api/status", secret="wrong-" + "x" * 40)
+        self.assertEqual((st, json.loads(data)["code"]), (401, "unauthorized"))
+        self.now += relay.FUTURE_SKEW + 2   # the clock moves on: signed requests are accepted again
+        self.assertEqual(self.call("GET", "/api/status")[0], 200)
+
+    def test_just_started_wake_sends_nothing(self):
+        self.relay.started = self.now
+        self.assertEqual(self.call("POST", "/api/wake", b"{}")[0], 503)
+        self.udp.settimeout(0.2)
+        with self.assertRaises(socket.timeout):
+            self.udp.recvfrom(256)
+
+    def test_wake_first_packet_failure_is_502_and_logged(self):
+        def broken(mac, broadcast):
+            raise OSError("Network is unreachable")
+        self.relay.wake_fn = broken
+        st, _, data, _ = self.call("POST", "/api/wake", b"{}")
+        self.assertEqual(st, 502)
+        j = json.loads(data)
+        self.assertIs(j["sent"], False)
+        self.assertIn("Network is unreachable", j["error"])
+        self.assertIn("FAILED: Network is unreachable", (Path(self.tmp.name) / "wake.log").read_text())
+        # a failed send does not use up the rate limit
+        for _ in range(relay.WAKE_LIMIT + 2):
+            self.assertEqual(self.call("POST", "/api/wake", b"{}")[0], 502)
+
+    def test_default_wake_sends_first_packet_before_returning(self):
+        sent = []
+        real = magic.send_magic
+
+        def fake(mac, broadcast="", count=3, interval=1.0, **kw):
+            sent.append(count)
+            return []
+        r = relay.Relay({"secret": SECRET, "mac": MAC}, wake_log=Path(self.tmp.name) / "w2.log", started=0)
+        import time as _t
+        real_sleep = _t.sleep
+        with mock_patch(magic, "send_magic", fake), mock_patch(relay.time, "sleep", lambda s: None):
+            r._default_wake(r.mac, "255.255.255.255")
+            self.assertEqual(sent[0], 1)   # synchronous: already sent when the call returns
+            for _ in range(100):
+                if len(sent) == 2:
+                    break
+                real_sleep(0.01)
+        self.assertEqual(sent, [1, 2])
+        self.assertIs(magic.send_magic, real)
+
+    def test_default_wake_first_send_error_propagates_later_errors_logged(self):
+        calls = []
+
+        def fake(mac, broadcast="", count=3, interval=1.0, **kw):
+            calls.append(count)
+            raise OSError("no route")
+        log = Path(self.tmp.name) / "w3.log"
+        r = relay.Relay({"secret": SECRET, "mac": MAC}, wake_log=log, started=0)
+        with mock_patch(magic, "send_magic", fake):
+            with self.assertRaises(OSError):
+                r._default_wake(r.mac, "255.255.255.255")
+        self.assertEqual(calls, [1])
+        self.assertFalse(log.exists())   # nothing logged here: try_wake logs the failure it re-raises
+
+    def test_connection_cap_closes_extra_connections(self):
+        srv = relay.make_server(self.relay, "127.0.0.1", 0, max_connections=2)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        socks = []
+        try:
+            port = srv.server_address[1]
+            for _ in range(2):   # two idle connections hold both slots
+                c = socket.create_connection(("127.0.0.1", port), timeout=3)
+                socks.append(c)
+            extra = socket.create_connection(("127.0.0.1", port), timeout=3)
+            socks.append(extra)
+            self.assertEqual(extra.recv(10), b"")   # closed by the server at once
+            socks[0].close()   # a slot frees up: the next client is served
+            for _ in range(100):
+                c = socket.create_connection(("127.0.0.1", port), timeout=3)
+                socks.append(c)
+                c.sendall(b"GET /nope HTTP/1.0\r\n\r\n")
+                if c.recv(20).startswith(b"HTTP/"):
+                    break
+            else:
+                self.fail("no connection was served after a slot freed up")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            for c in socks:
+                c.close()
+            t.join(5)
+
+    def test_read_timeout_is_short(self):
+        self.assertEqual(relay.REQUEST_TIMEOUT, 5)
+        self.assertEqual(relay.MAX_CONNECTIONS, 16)
 
 
 class BindRules(unittest.TestCase):
@@ -214,8 +318,92 @@ class BindRules(unittest.TestCase):
             relay.resolve_bind(None, False, tailscale=lambda: None)
         self.assertIn("Tailscale", str(cm.exception))
 
-    def test_explicit_bind(self):
-        self.assertEqual(relay.resolve_bind("192.168.1.5", False, tailscale=lambda: None), "192.168.1.5")
+    def test_explicit_bind_only_tailscale_or_loopback(self):
+        no_ts = lambda: None
+        for ok in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "127.0.0.1", "::1"):
+            self.assertEqual(relay.resolve_bind(ok, False, tailscale=no_ts), ok)
+        for bad in ("0", "", "0.0.0.0", "::", "192.168.1.5", "10.0.0.2", "100.128.0.1", "100.63.255.255",
+                    "localhost", "example.com", "8.8.8.8"):
+            if not bad:
+                continue
+            with self.assertRaises(relay.BindError, msg=bad) as cm:
+                relay.resolve_bind(bad, False, tailscale=no_ts)
+            self.assertIn("--lan", str(cm.exception))
+
+    def test_lan_allows_explicit_lan_address(self):
+        self.assertEqual(relay.resolve_bind("192.168.1.5", True, tailscale=lambda: None), "192.168.1.5")
+
+
+class TailscaleDetection(unittest.TestCase):
+    class FakeSock:
+        def __init__(self, ip, fail=False):
+            self.ip, self.fail, self.connected = ip, fail, None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def connect(self, addr):
+            if self.fail:
+                raise OSError("Network is unreachable")
+            self.connected = addr
+
+        def getsockname(self):
+            return (self.ip, 54321)
+
+    def factory(self, ip, fail=False):
+        made = []
+
+        def make(*a, **k):
+            s = self.FakeSock(ip, fail)
+            made.append(s)
+            return s
+        make.made = made
+        return make
+
+    def test_socket_fallback_uses_the_tailscale_dns_address(self):
+        f = self.factory("100.101.102.103")
+        self.assertEqual(relay._tailscale_from_socket(f), "100.101.102.103")
+        self.assertEqual(f.made[0].connected, ("100.100.100.100", 53))
+
+    def test_socket_fallback_rejects_non_tailscale_and_errors(self):
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("192.168.1.9")))
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("0.0.0.0")))
+        self.assertIsNone(relay._tailscale_from_socket(self.factory("x", fail=True)))
+
+    def test_cli_missing_falls_back_to_socket(self):
+        from unittest import mock
+        with mock.patch.object(relay.subprocess, "run", side_effect=FileNotFoundError("tailscale")), \
+                mock.patch.object(relay, "_tailscale_from_socket", return_value="100.80.1.2"):
+            self.assertEqual(relay.tailscale_ipv4(), "100.80.1.2")
+
+    def test_cli_answer_wins_and_must_be_in_range(self):
+        from unittest import mock
+
+        def run(argv, **k):
+            return mock.Mock(returncode=0, stdout="192.168.1.5\n")
+        with mock.patch.object(relay.subprocess, "run", run), \
+                mock.patch.object(relay, "_tailscale_from_socket", return_value=None):
+            self.assertIsNone(relay.tailscale_ipv4())
+        with mock.patch.object(relay.subprocess, "run", lambda argv, **k: mock.Mock(returncode=0, stdout="100.64.0.7\n")):
+            self.assertEqual(relay.tailscale_ipv4(), "100.64.0.7")
+
+    def test_pairing_uses_detected_address_and_placeholder_only_without(self):
+        import io
+        from unittest import mock
+        cfg = {"mac": MAC, "secret": SECRET, "public_host": ""}
+        out = io.StringIO()
+        with mock.patch.object(relay, "tailscale_ipv4", return_value="100.80.1.2"):
+            relay.print_pairing(cfg, out=out)
+        self.assertIn(f"http://100.80.1.2:8765/#pair={SECRET}", out.getvalue())
+        self.assertNotIn("<tailscale-ip", out.getvalue())
+        out = io.StringIO()
+        with mock.patch.object(relay, "tailscale_ipv4", return_value=None):
+            relay.print_pairing(cfg, out=out)
+        self.assertIn("<tailscale-ip-of-this-device>", out.getvalue())
+        self.assertIn("Tailscale address was not found", out.getvalue())
 
 
 class ConfigAndCli(unittest.TestCase):

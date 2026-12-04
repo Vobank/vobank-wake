@@ -9,12 +9,12 @@ const T = {
     sent: 'Wake signal sent. The PC needs about a minute to start.', rate: 'Too many wake requests. Try again in a few minutes.',
     needPair: 'Not paired. Open the pairing link printed by "relay init" on this device (it ends with #pair=…).',
     unauth: 'Rejected: not paired with this relay, or this phone\'s clock is wrong. Pair again.', fake: 'The reply is not authentic and was ignored.',
-    error: 'Something went wrong', offline: 'Cannot reach the relay.' },
+    error: 'Something went wrong', offline: 'Cannot reach the relay.', starting: 'The relay has just started; trying again in a few seconds…' },
   ru: { title: 'Включить ПК', turnOn: 'Включить ПК', up: 'ПК включён', down: 'ПК выключен', checking: 'Проверяю…', connect: 'Подключиться (удалённый рабочий стол)',
     sent: 'Сигнал отправлен. ПК запускается около минуты.', rate: 'Слишком много запросов. Попробуй через несколько минут.',
     needPair: 'Нет сопряжения. Открой ссылку сопряжения, которую вывела команда «relay init» (она заканчивается на #pair=…).',
     unauth: 'Отклонено: нет сопряжения с этим реле или неверные часы на телефоне. Сопряги заново.', fake: 'Ответ не подлинный и проигнорирован.',
-    error: 'Что-то пошло не так', offline: 'Реле недоступно.' },
+    error: 'Что-то пошло не так', offline: 'Реле недоступно.', starting: 'Реле только что запустилось; повторю через несколько секунд…' },
   de: { title: 'PC einschalten', turnOn: 'PC einschalten', up: 'PC ist an', down: 'PC ist aus', checking: 'Prüfe…', connect: 'Verbinden (Remotedesktop)',
     sent: 'Wecksignal gesendet. Der PC braucht etwa eine Minute zum Starten.', rate: 'Zu viele Weckanfragen. Versuche es in ein paar Minuten erneut.',
     needPair: 'Nicht gekoppelt. Öffne den Kopplungslink von „relay init“ (er endet auf #pair=…).',
@@ -100,7 +100,7 @@ const secret = () => { try { return localStorage.getItem(KEY) || window.__secret
 
 let clockOffsetMs = 0;   // relay's clock minus the phone's, learned from a signed 401
 
-async function api(method, path, payload) {
+async function api(method, path, payload, tries = 0) {
   const body = payload === undefined ? '' : JSON.stringify(payload);
   const headers = ArSign.headers(secret(), method, path, body, Date.now() + clockOffsetMs);
   const init = { method, headers: Object.assign({}, headers), cache: 'no-store' };
@@ -116,8 +116,15 @@ async function api(method, path, payload) {
     const n = Number(data.now);
     if (ArSign.equal(data.now_sig, ArSign.hmacHex(secret(), `clock\n${headers['X-AR-Nonce']}\n${n}`))) {
       const off = n * 1000 - Date.now();
-      if (Math.abs(off - clockOffsetMs) > 5000) { clockOffsetMs = off; return api(method, path, payload); }
+      if (Math.abs(off - clockOffsetMs) > 5000) { clockOffsetMs = off; return api(method, path, payload, tries); }
     }
+  }
+  // The relay has just (re)started and refuses signed requests for a few seconds: wait and sign again.
+  if (res.status === 503 && data.code === 'just_started' && tries < 3) {
+    const wait = Math.min(15, Math.max(3, parseInt(res.headers.get('Retry-After') || '5', 10) || 5));
+    say(L.starting);
+    await new Promise(r => setTimeout(r, wait * 1000));
+    return api(method, path, payload, tries + 1);
   }
   if (!res.ok) { const e = new Error(data.error || L.error); e.status = res.status; e.code = data.code; throw e; }
   return data;
@@ -127,6 +134,7 @@ function say(text) { $('msg').textContent = text || ''; }
 function explain(e) {
   if (e.status === 401) return L.unauth;
   if (e.status === 429) return L.rate;
+  if (e.code === 'just_started') return L.starting;
   if (e.code === 'fake') return L.fake;
   if (e instanceof TypeError) return L.offline;
   return L.error + (e.message ? ': ' + e.message : '');

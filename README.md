@@ -1,0 +1,109 @@
+# Wake — turn your PC on from anywhere and keep working
+
+**English** · [Русский](README.ru.md)
+
+Your PC is off and you are not at home. Press **Turn on PC** on your phone, wait until it says *up*, connect with
+Remote Desktop, type your Windows password — and Visual Studio is already open with your project.
+
+Part of the [Vobank](https://github.com/Vobank) family of Claude Code plugins. Works on its own; the
+[autopilot phone app](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) can show the button too.
+Pure Python standard library, no accounts or cloud of ours.
+
+## How it works
+```
+phone / laptop ── Tailscale ──► relay at home (always on) ── Wake-on-LAN ──► PC
+      └──────────── Remote Desktop over Tailscale (you type the password) ──────┘
+```
+- A powered-off PC wakes only on a *magic packet* sent **inside** your home network. So something at home that is
+  always on sends it: **your router** (many have a Wake-on-LAN button in their app) or a tiny **relay** on an old Android
+  phone, a Raspberry Pi or a NAS.
+- Remote Desktop runs only inside [Tailscale](https://tailscale.com), a free private network between your own devices.
+  It is **never** opened to the internet: the firewall rule allows port 3389 only from Tailscale addresses.
+- When you sign in, Visual Studio (or VS Code) opens with your project.
+
+## Install
+```
+claude plugin marketplace add Vobank/vobank-wake
+claude plugin install wake@vobank-wake
+```
+Then in Claude Code: `/wake:setup` — it walks you through every step and asks before each change. Without Claude Code:
+`launcher/vobank-wake` (Windows: `launcher\vobank-wake.cmd`) with the commands below (Python 3.9+).
+
+## Commands
+| Command | What it does |
+|---|---|
+| `doctor` | Read-only check of the PC: wired network card and its MAC, wake settings, fast startup, Remote Desktop and NLA, firewall, Tailscale, the sign-in entry; a one-line fix for each problem; BIOS steps. `--json` for scripts. The firewall check needs an administrator prompt (otherwise it says so and prints the command); it flags every rule that lets port 3389 in from outside Tailscale. |
+| `setup --project <folder> [--editor vs\|code] [--dry-run] [--yes]` | Prepares the PC (administrator prompt): wake on the wired card, fast startup off, Remote Desktop with NLA, a firewall rule for Tailscale only (bound to the Tailscale adapter, so Tailscale must be installed first), the stock Remote Desktop rules (TCP and UDP) closed for public networks, the sign-in entry. A setting that cannot be read is left alone. Saves every old value first, in an administrator-only folder (`%ProgramData%\vobank-wake`); stops without changes if the firewall cannot be read; `--dry-run` shows the exact commands. A relative `--project` is taken from the folder you run it in. |
+| `undo [--dry-run]` | Puts back exactly what setup changed. |
+| `wake --mac <MAC> [--broadcast <addr>]` | Sends a magic packet from any machine on the home network. |
+| `relay init --mac <MAC> --pc-host <Tailscale name>` | On the always-on device: writes the config with a fresh secret and prints the pairing link and QR. |
+| `relay serve` | Runs the relay (binds to the Tailscale address; `--lan` only if you really want the home network). |
+| `relay status` | Shows the config and the pairing link again. |
+
+## One-time steps you do yourself
+1. **BIOS/UEFI:** turn on *Wake on LAN* / *Power On By PCI-E* / *Resume by PME*; turn off *ErP* / *EuP* / *Deep Sleep*.
+2. **Cable:** wake over Wi-Fi rarely works; use the wired network card.
+3. **Tailscale** on the PC and on your phone/laptop, same account (a security key or 2FA is a good idea).
+4. **Router or relay:** if your router's app has Wake-on-LAN (FRITZ!Box, Keenetic, ASUS, TP-Link Deco/Tether, MikroTik,
+   OpenWrt), add the MAC that `doctor` prints. Provider cable boxes usually have none: run the relay on an always-on
+   device (Android: Termux + `pkg install python`; Raspberry Pi: python3 is preinstalled).
+5. **Remote Desktop app:** *Windows App* (Android, iOS, macOS) or `mstsc` on Windows, address = the PC's Tailscale name.
+   Remote Desktop needs Windows Pro/Enterprise on the PC.
+
+## Running the relay on an always-on device
+Install Tailscale on that device first, sign in with the same account, then run `relay init --mac <PC MAC>
+--pc-host <PC Tailscale name>` once and scan the QR / open the link on your phone. `relay serve` listens only on the
+device's Tailscale address (or loopback); without `--lan` any other `--bind` address is refused. If the `tailscale`
+command is missing (Android), the address is found by asking the system which source address it would use for
+Tailscale's `100.100.100.100`.
+
+**Android phone (Termux).** Install the *Tailscale* app from Google Play and sign in (keep its VPN on), install
+*Termux* (and *Termux:Boot*) from F-Droid, then:
+```
+pkg install python
+git clone https://github.com/Vobank/vobank-wake && cd vobank-wake
+python -m vobank_wake relay init --mac AA:BB:CC:DD:EE:FF --pc-host my-pc
+termux-wake-lock
+python -m vobank_wake relay serve
+```
+`termux-wake-lock` keeps Android from putting Termux to sleep (also switch off battery optimisation for Termux and
+Tailscale). To start it after a reboot, create `~/.termux/boot/vobank-wake`:
+```
+#!/data/data/com.termux/files/usr/bin/sh
+termux-wake-lock
+cd ~/vobank-wake && python -m vobank_wake relay serve >> ~/vobank-wake-relay.log 2>&1
+```
+and run `chmod +x ~/.termux/boot/vobank-wake`; open Termux:Boot once so Android allows it.
+
+**Raspberry Pi / any Linux (systemd user service).** After `relay init`, create `~/.config/systemd/user/vobank-wake.service`:
+```
+[Unit]
+Description=vobank-wake relay
+After=network-online.target tailscaled.service
+
+[Service]
+WorkingDirectory=%h/vobank-wake
+ExecStart=/usr/bin/python3 -m vobank_wake relay serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+then `systemctl --user daemon-reload && systemctl --user enable --now vobank-wake` and, so it runs without a login,
+`sudo loginctl enable-linger $USER`. Logs: `journalctl --user -u vobank-wake`. If Tailscale comes up after the relay
+(the relay exits when it finds no Tailscale address), `Restart=on-failure` starts it again.
+
+If a request fails with *the relay has just started*, the page waits a few seconds and tries again by itself.
+
+## Security
+- Nothing is opened to the internet: the relay listens on its Tailscale address; Remote Desktop only from Tailscale.
+- The relay can do two things: send a magic packet and say whether the PC is up. Requests are signed (the secret never
+  travels), replays are refused, wakes are rate-limited (6 per 10 minutes) and logged.
+- Setup never touches passwords, accounts or BitLocker and never turns the firewall off; `undo` restores every value. Its record is checked against an allowlist before use and is writable by administrators only.
+- Your Windows password is typed into the Remote Desktop app only; this tool never sees or stores it.
+
+## Tests
+`python -m unittest discover -s tests -q`
+
+License: MIT.

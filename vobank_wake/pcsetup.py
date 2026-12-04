@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import glob
+import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,10 @@ from typing import Any, Dict, List, Optional, Tuple
 RULE_NAME = "vobank-wake-rdp-tailscale"
 RULE_DISPLAY = "vobank-wake RDP via Tailscale"
 TAILSCALE_RANGE = "100.64.0.0/10"
+RDP_PORT = 3389
+TAILSCALE_ALIAS ="Tailscale"   # the Windows adapter name the Tailscale installer creates
+UNKNOWN = "unknown"          # recorded in undo.json when a value could not be read before setup
+REFUSED = "refused: "        # prefix of a plan warning that makes setup exit 1
 RUN_VALUE = "vobank-wake-open"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 POWER_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
@@ -128,9 +134,16 @@ class WinReg:
 REG: Any = WinReg()
 
 
+# PowerShell treats all of these as a single quote inside '...' strings; doubling one keeps it literal.
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
 def _q(s: str) -> str:
-    """Quote for a PowerShell single-quoted string."""
-    return "'" + s.replace("'", "''") + "'"
+    """Quote for a PowerShell single-quoted string: every single-quote character (U+0027, U+2018, U+2019,
+    U+201A, U+201B) is doubled, so a value can never end the string. NUL is refused."""
+    if "\x00" in s:
+        raise ValueError("NUL in a value for PowerShell")
+    return "'" + "".join(c + c if c in _PS_QUOTES else c for c in s) + "'"
 
 
 def _ps(script: str) -> List[str]:
@@ -170,12 +183,24 @@ def _as_list(v: Any) -> List[Any]:
 
 
 def _undo_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    """%ProgramData%\vobank-wake: writable only by Administrators/SYSTEM (setup sets the ACL)."""
+    base = os.environ.get("ProgramData") or r"C:\ProgramData"
     return os.path.join(base, "vobank-wake")
 
 
 def _undo_path() -> str:
     return os.path.join(_undo_dir(), "undo.json")
+
+
+def _legacy_undo_path() -> str:
+    """Per-user location (user-writable, so never trusted for a real undo); read by ``undo --dry-run`` only."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "vobank-wake", "undo.json")
+
+
+def _package_root() -> str:
+    """The plugin folder (it contains the vobank_wake package)."""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 # --------------------------------------------------------------------------- readers
@@ -241,18 +266,78 @@ def read_wake_armed() -> Tuple[Optional[List[str]], Optional[str]]:
     return names, None
 
 
+FIREWALL_PS = (
+    "$rules=@{}; Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | "
+    "ForEach-Object { $rules[[string]$_.Name]=$_ }; "
+    "$port=@{}; Get-NetFirewallPortFilter -All | ForEach-Object { $port[[string]$_.InstanceID]=$_ }; "
+    "$addr=@{}; Get-NetFirewallAddressFilter -All | ForEach-Object { $addr[[string]$_.InstanceID]=$_ }; "
+    "$app=@{}; Get-NetFirewallApplicationFilter -All | ForEach-Object { $app[[string]$_.InstanceID]=$_ }; "
+    "$ifc=@{}; Get-NetFirewallInterfaceFilter -All | ForEach-Object { $ifc[[string]$_.InstanceID]=$_ }; "
+    "@($rules.Keys | ForEach-Object { $r=$rules[$_]; [pscustomobject]@{Name=[string]$r.Name;"
+    "Display=[string]$r.DisplayName;Profile=[string]$r.Profile;"
+    "Protocol=[string]$port[$_].Protocol;LocalPort=(@($port[$_].LocalPort) -join ',');"
+    "Remote=(@($addr[$_].RemoteAddress) -join ',');Program=[string]$app[$_].Program;"
+    "Service=[string]$app[$_].Service;Interface=(@($ifc[$_].InterfaceAlias) -join ',')} }) | "
+    "ConvertTo-Json -Compress")
+
+
+def port_covers(spec: str, port: int = RDP_PORT) -> bool:
+    """True when a LocalPort filter value (``Any``, ``3389``, ``3000-4000``, a comma list of those) includes ``port``.
+    Keywords such as ``RPC`` or ``IPHTTPSIn`` do not cover a numbered port."""
+    for tok in (t.strip() for t in (spec or "").split(",")):
+        if not tok:
+            continue
+        if tok.lower() == "any":
+            return True
+        m = re.fullmatch(r"(\d{1,5})(?:\s*-\s*(\d{1,5}))?", tok)
+        if m and int(m.group(1)) <= port <= int(m.group(2) or m.group(1)):
+            return True
+    return False
+
+
+def reaches_rdp(rule: Dict[str, str]) -> bool:
+    """Can this enabled inbound allow rule let a connection to port 3389 in (TCP or UDP)?
+
+    The protocol must be TCP, UDP or Any and LocalPort must cover 3389. A rule with LocalPort Any that is tied to
+    one program or service (the usual per-application rules) is not counted: it only matters if that program
+    listens on 3389, which the stock RDP rules (explicit port) cover.
+    """
+    proto = (rule.get("Protocol") or "Any").strip().lower()
+    if proto not in ("tcp", "udp", "any", "6", "17"):
+        return False
+    ports = rule.get("LocalPort") or "Any"
+    if not port_covers(ports):
+        return False
+    if ports.strip().lower() == "any":
+        prog = (rule.get("Program") or "Any").strip().lower()
+        svc = (rule.get("Service") or "Any").strip().lower()
+        if prog not in ("any", "") or svc not in ("any", ""):
+            return False
+    return True
+
+
 def read_firewall() -> Tuple[Optional[List[Dict[str, str]]], Optional[str]]:
-    """Enabled inbound allow rules that cover TCP 3389 (name, display, profile, remote)."""
-    rc, out, err = _run(_psq(
-        "Get-NetFirewallPortFilter -Protocol TCP | Where-Object { $_.LocalPort -contains '3389' } | "
-        "ForEach-Object { $r = $_ | Get-NetFirewallRule; "
-        "if ($r.Enabled -eq 'True' -and $r.Direction -eq 'Inbound' -and $r.Action -eq 'Allow') { "
-        "$a = $r | Get-NetFirewallAddressFilter; [pscustomobject]@{Name=[string]$r.Name;"
-        "Display=[string]$r.DisplayName;Profile=[string]$r.Profile;"
-        "Remote=(@($a.RemoteAddress) -join ',')} } } | ConvertTo-Json -Compress"))
+    """Every enabled inbound allow rule that can let 3389 in (TCP or UDP; port Any, a range or a list included).
+
+    Each rule: Name, Display, Profile, Protocol, LocalPort, Remote, Program, Service, Interface.
+    Returns (None, reason) when the rules cannot be read."""
+    rc, out, err = _run(_psq(FIREWALL_PS))
     if rc != 0:
         return None, (_oneline(err) or "firewall query failed (rc=%s)" % rc)
-    return _as_list(_json(out)), None
+    data = _json(out)
+    if data is None and out.strip():
+        return None, "firewall query returned unreadable output"
+    rules = [r for r in _as_list(data) if isinstance(r, dict)]
+    return [r for r in rules if reaches_rdp(r)], None
+
+
+def read_tailscale_adapter() -> Optional[bool]:
+    """True when the Windows adapter that Tailscale creates exists, False when it does not, None when unreadable."""
+    rc, out, _ = _run(_psq("@(Get-NetAdapter -Name %s -ErrorAction SilentlyContinue | ForEach-Object { "
+                           "[string]$_.Name }) | ConvertTo-Json -Compress" % _q(TAILSCALE_ALIAS)))
+    if rc != 0:
+        return None
+    return bool(_as_list(_json(out)))
 
 
 def read_tailscale() -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -296,10 +381,31 @@ def find_code() -> str:
     return shutil.which("code") or "code"
 
 
+def _in_tailscale(part: str) -> bool:
+    """True when one RemoteAddress entry (address, CIDR, mask form or ``a-b`` range) lies inside 100.64.0.0/10."""
+    net = ipaddress.ip_network(TAILSCALE_RANGE)
+    part = part.strip()
+    try:
+        if "-" in part:
+            lo, hi = (ipaddress.ip_address(x.strip()) for x in part.split("-", 1))
+            return lo in net and hi in net
+        if "/" in part:
+            return ipaddress.ip_network(part, strict=False).subnet_of(net)
+        return ipaddress.ip_address(part) in net
+    except ValueError:
+        return False   # Any, LocalSubnet, Internet, IPv6 ... : not provably inside the Tailscale range
+
+
 def is_tailscale_only(remote: str) -> bool:
-    """True when a rule's remote address list is only the Tailscale range."""
+    """True when a rule's remote address list lies entirely inside the Tailscale range."""
     parts = [p.strip() for p in remote.split(",") if p.strip()]
-    return bool(parts) and all(p == TAILSCALE_RANGE for p in parts)
+    return bool(parts) and all(_in_tailscale(p) for p in parts)
+
+
+def has_tailscale_interface(rule: Dict[str, str]) -> bool:
+    """True when a rule is bound to the Tailscale network adapter."""
+    ifs = [i.strip().lower() for i in (rule.get("Interface") or "").split(",") if i.strip()]
+    return bool(ifs) and all(i == TAILSCALE_ALIAS.lower() for i in ifs)
 
 
 def _has_public(profile: str) -> bool:
@@ -311,6 +417,40 @@ def _has_public(profile: str) -> bool:
 
 def _chk(cid: str, status: str, what: str, fix: Optional[str] = None) -> Dict[str, Any]:
     return {"id": cid, "status": status, "what": what, "fix": fix}
+
+
+def _rule_label(r: Dict[str, str]) -> str:
+    return "%s (%s %s)" % (r.get("Display") or r.get("Name", "?"), r.get("Protocol") or "Any",
+                           r.get("LocalPort") or "Any")
+
+
+def _firewall_check(elev: str) -> Dict[str, Any]:
+    """The firewall check: every enabled inbound allow rule that can reach 3389 (TCP or UDP) except ours."""
+    rules, fwhy = read_firewall()
+    if rules is None:
+        return _chk("firewall", "warn", "could not read firewall rules: " + (fwhy or ""),
+                    "run doctor from an elevated prompt")
+    ours = [r for r in rules if r.get("Name") == RULE_NAME]
+    others = [r for r in rules if r.get("Name") != RULE_NAME]
+    outside = [r for r in others if not is_tailscale_only(r.get("Remote", ""))]
+    bad = [r for r in outside if _has_public(r.get("Profile", ""))]
+    lan = [r for r in outside if r not in bad]
+    mine_open = [r for r in ours if not is_tailscale_only(r.get("Remote", ""))]
+    if bad or mine_open:
+        return _chk("firewall", "FAIL", "rule(s) let RDP (3389) in on the Public profile from anywhere: "
+                    + ", ".join(_rule_label(r) for r in bad + mine_open),
+                    "setup closes the Public profile of stock Remote Desktop rules and recreates ours (%s); "
+                    "disable any other listed rule yourself" % elev)
+    if not ours:
+        return _chk("firewall", "warn", 'rule "%s" not present' % RULE_DISPLAY, "setup adds it (%s)" % elev)
+    if not all(has_tailscale_interface(r) for r in ours):
+        return _chk("firewall", "warn", 'rule "%s" is not bound to the %s network adapter'
+                    % (RULE_DISPLAY, TAILSCALE_ALIAS), "setup recreates it with the binding (%s)" % elev)
+    if lan:
+        return _chk("firewall", "warn", "RDP also allowed outside the Tailscale range by: "
+                    + ", ".join(_rule_label(r) for r in lan),
+                    "fine on a trusted home LAN; remove those rules if you want Tailscale only")
+    return _chk("firewall", "ok", "RDP only reachable from the Tailscale range")
 
 
 def run_doctor() -> Dict[str, Any]:
@@ -407,28 +547,11 @@ def run_doctor() -> Dict[str, Any]:
     else:
         checks.append(_chk("nla", "FAIL", "Network Level Authentication is off", "setup turns it on (%s)" % elev))
 
-    rules, fwhy = read_firewall()
-    if rules is None:
-        checks.append(_chk("firewall", "warn", "could not read firewall rules: " + (fwhy or ""),
-                           "run doctor from an elevated prompt"))
+    if not admin:
+        checks.append(_chk("firewall", "warn", "firewall not checked (needs an administrator prompt)",
+                           "run in an elevated prompt: " + _elevated_command(["doctor"])[0]))
     else:
-        ours = [r for r in rules if r.get("Name") == RULE_NAME]
-        others = [r for r in rules if r.get("Name") != RULE_NAME]
-        bad = [r for r in others if not is_tailscale_only(r.get("Remote", "")) and _has_public(r.get("Profile", ""))]
-        lan = [r for r in others if not is_tailscale_only(r.get("Remote", "")) and r not in bad]
-        if bad:
-            checks.append(_chk("firewall", "FAIL", "rule(s) let RDP (3389) in on the Public profile from anywhere: "
-                               + ", ".join(r.get("Display") or r.get("Name", "?") for r in bad),
-                               "setup disables the Public profile of stock Remote Desktop rules (%s)" % elev))
-        elif not ours:
-            checks.append(_chk("firewall", "warn", 'rule "%s" not present' % RULE_DISPLAY,
-                               "setup adds it (%s)" % elev))
-        elif lan:
-            checks.append(_chk("firewall", "warn", "RDP also allowed on the home LAN by: "
-                               + ", ".join(r.get("Display") or r.get("Name", "?") for r in lan),
-                               "fine at home; remove if you want Tailscale only"))
-        else:
-            checks.append(_chk("firewall", "ok", "RDP only reachable from the Tailscale range"))
+        checks.append(_firewall_check(elev))
 
     ip, name, twhy = read_tailscale()
     info["tailscale_ip"], info["tailscale_name"] = ip, name
@@ -530,21 +653,57 @@ def _exec(op: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _safe_get(hive: str, path: str, name: str) -> Any:
+class SetupError(Exception):
+    """setup/undo must stop (nothing has been changed)."""
+
+
+def _reg_state(hive: str, path: str, name: str, kind: str = "dword") -> Tuple[Any, Optional[str]]:
+    """Read a value for the plan: (value, None) where value is 0/1 (dword) or a str, or None when missing;
+    (UNKNOWN, why) when it cannot be read or has a value we do not understand (such a setting is left alone)."""
+    label = "%s\\%s %s" % (hive, path, name)
     try:
-        return REG.get(hive, path, name)
-    except Exception:
-        return None
+        v = REG.get(hive, path, name)
+    except Exception as e:
+        return UNKNOWN, "%s could not be read (%s: %s)" % (label, type(e).__name__, e)
+    if v is None:
+        return None, None
+    if kind == "dword" and type(v) is int and v in (0, 1):
+        return v, None
+    if kind == "str" and isinstance(v, str) and v != UNKNOWN:
+        return v, None
+    return UNKNOWN, "%s has an unexpected value %r" % (label, v)
 
 
-def build_plan(project: Optional[str], editor: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+PROFILES = ("Domain", "Private", "Public", "Any")
+RULE_NAME_RE = re.compile(r"RemoteDesktop-[A-Za-z0-9._-]{1,100}")
+RUN_VALUE_RE = re.compile(r'"[^"\r\n]{1,500}\.exe" "[^"\r\n]{1,500}"', re.I)
+
+
+def _valid_profile(v: Any) -> bool:
+    if not isinstance(v, str) or not v:
+        return False
+    parts = v.split(",")
+    return all(p in PROFILES for p in parts) and len(set(parts)) == len(parts)
+
+
+def _clean_name(v: Any) -> bool:
+    return isinstance(v, str) and 0 < len(v) <= 300 and not any(ord(c) < 32 or c == "\x7f" for c in v)
+
+
+def build_plan(project: Optional[str], editor: str, strict: bool = True) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Read the current state and build the steps still needed.
 
-    Each step: ``{id, title, old, ops, undo_ops}``; steps already in the wanted state
-    are left out, so the plan is idempotent.  Returns (steps, warnings).
+    Each step: ``{id, title, old, ops}``; steps already in the wanted state are left out, so the plan is
+    idempotent.  A setting that cannot be read is NEVER changed: it is reported and recorded as unknown (a step
+    with no ops).  Without a ``Tailscale`` network adapter the Remote Desktop and firewall steps are refused.
+    With ``strict`` an unreadable firewall raises SetupError (fail closed).  Returns (steps, warnings).
     """
     steps: List[Dict[str, Any]] = []
     warns: List[str] = []
+
+    def unknown(sid: str, old: Dict[str, Any], why: str) -> None:
+        warns.append("%s; left unchanged" % why)
+        steps.append({"id": sid, "title": "unknown: " + sid, "old": old, "ops": []})
 
     adapters, why = read_adapters()
     nic, wifi = pick_nic(adapters)
@@ -554,60 +713,60 @@ def build_plan(project: Optional[str], editor: str) -> Tuple[List[Dict[str, Any]
         if wifi:
             warns.append("no wired adapter found; using Wi-Fi adapter %s (wake over Wi-Fi rarely works)" % nic["Name"])
         name, desc = nic["Name"], nic.get("Description", "")
-        pm, _ = read_power(name)
-        old = (pm or {}).get("WakeOnMagicPacket", "")
-        if old.lower() != "enabled":
+        pm, pwhy = read_power(name)
+        val = str((pm or {}).get("WakeOnMagicPacket", ""))
+        if pm is None:
+            unknown("wake_magic", {"adapter": name, "value": UNKNOWN},
+                    "could not read the wake setting of %s (%s)" % (name, pwhy))
+        elif val.lower() == "enabled":
+            pass
+        elif val.lower() == "disabled":
             steps.append({
                 "id": "wake_magic", "title": "wake on magic packet on adapter %s" % name,
-                "old": {"adapter": name, "value": old or "Disabled"},
+                "old": {"adapter": name, "value": "Disabled"},
                 "ops": [_cmd_op(_ps("Set-NetAdapterPowerManagement -Name %s -WakeOnMagicPacket Enabled" % _q(name)))]})
-        armed, _ = read_wake_armed()
-        if armed is None or not any(desc.lower() == a.lower() for a in armed):
+        else:
+            unknown("wake_magic", {"adapter": name, "value": UNKNOWN},
+                    "the wake on magic packet value of %s is %r (the driver may not offer it)" % (name, val))
+        armed, awhy = read_wake_armed()
+        if armed is None:
+            unknown("wake_device", {"device": desc, "armed": UNKNOWN},
+                    "could not read the wake-armed list (%s)" % awhy)
+        elif not any(desc.lower() == a.lower() for a in armed):
             steps.append({
                 "id": "wake_device", "title": "allow %s to wake the computer" % desc,
                 "old": {"device": desc, "armed": False},
                 "ops": [_cmd_op(["powercfg", "/deviceenablewake", desc])]})
 
-    hb = _safe_get("HKLM", POWER_KEY, "HiberbootEnabled")
-    if hb != 0:
+    hb, hbwhy = _reg_state("HKLM", POWER_KEY, "HiberbootEnabled")
+    if hb == UNKNOWN:
+        unknown("fast_startup", {"HiberbootEnabled": UNKNOWN}, hbwhy or "")
+    elif hb != 0:
         steps.append({"id": "fast_startup", "title": "turn fast startup off",
                       "old": {"HiberbootEnabled": hb},
                       "ops": [_reg_op("HKLM", POWER_KEY, "HiberbootEnabled", 0)]})
 
-    deny = _safe_get("HKLM", TS_KEY, "fDenyTSConnections")
-    nla = _safe_get("HKLM", RDP_TCP_KEY, "UserAuthentication")
-    ops = []
-    if deny != 0:
-        ops.append(_reg_op("HKLM", TS_KEY, "fDenyTSConnections", 0))
-    if nla != 1:
-        ops.append(_reg_op("HKLM", RDP_TCP_KEY, "UserAuthentication", 1))
-    if ops:
-        steps.append({"id": "rdp", "title": "turn Remote Desktop on with NLA",
-                      "old": {"fDenyTSConnections": deny, "UserAuthentication": nla}, "ops": ops})
-
-    rules, _ = read_firewall()
-    rules = rules or []
-    if not any(r.get("Name") == RULE_NAME and is_tailscale_only(r.get("Remote", "")) for r in rules):
-        steps.append({
-            "id": "fw_rule", "title": 'firewall rule "%s": TCP 3389 from %s only' % (RULE_DISPLAY, TAILSCALE_RANGE),
-            "old": {"name": RULE_NAME},
-            "ops": [_cmd_op(_ps("Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME))),
-                    _cmd_op(_ps("New-NetFirewallRule -Name %s -DisplayName %s -Direction Inbound -Action Allow "
-                                "-Protocol TCP -LocalPort 3389 -RemoteAddress %s -Profile Any"
-                                % (_q(RULE_NAME), _q(RULE_DISPLAY), TAILSCALE_RANGE)))]})
-    stock = [r for r in rules if r.get("Name", "").startswith("RemoteDesktop-") and _has_public(r.get("Profile", ""))]
-    if stock:
-        entries, ops = [], []
-        for r in stock:
-            prof = r["Profile"].replace(" ", "")
-            keep = [p for p in ("Domain", "Private") if prof.lower() in ("any", "all") or p.lower() in prof.lower()]
-            entries.append({"name": r["Name"], "profile": prof, "enabled": True})
-            if keep:
-                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Profile %s" % (_q(r["Name"]), ",".join(keep)))))
-            else:
-                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Enabled False" % _q(r["Name"]))))
-        steps.append({"id": "fw_stock", "title": "stock Remote Desktop firewall rules: not on the Public profile",
-                      "old": {"rules": entries}, "ops": ops})
+    ts_adapter = read_tailscale_adapter()
+    if ts_adapter is not True:
+        warns.append(REFUSED + "Remote Desktop and firewall steps skipped: " + (
+            "there is no network adapter named '%s'. Install Tailscale first (tailscale.com/download), sign in, "
+            "then run setup again" % TAILSCALE_ALIAS if ts_adapter is False else
+            "could not check for the '%s' network adapter; install Tailscale first and try again" % TAILSCALE_ALIAS))
+    else:
+        _plan_firewall(steps, warns, strict)
+        deny, dwhy = _reg_state("HKLM", TS_KEY, "fDenyTSConnections")
+        nla, nwhy = _reg_state("HKLM", RDP_TCP_KEY, "UserAuthentication")
+        ops = []
+        for val_, why_ in ((deny, dwhy), (nla, nwhy)):
+            if val_ == UNKNOWN:
+                warns.append("%s; left unchanged" % why_)
+        if deny != UNKNOWN and deny != 0:
+            ops.append(_reg_op("HKLM", TS_KEY, "fDenyTSConnections", 0))
+        if nla != UNKNOWN and nla != 1:
+            ops.append(_reg_op("HKLM", RDP_TCP_KEY, "UserAuthentication", 1))
+        if ops or UNKNOWN in (deny, nla):
+            steps.append({"id": "rdp", "title": "turn Remote Desktop on with NLA",
+                          "old": {"fDenyTSConnections": deny, "UserAuthentication": nla}, "ops": ops})
 
     if project:
         target = solution_target(project)
@@ -621,13 +780,61 @@ def build_plan(project: Optional[str], editor: str) -> Tuple[List[Dict[str, Any]
             else:
                 warns.append("Visual Studio not found by vswhere; logon entry skipped (try --editor code)")
         if cmdline is not None:
-            cur = _safe_get("HKCU", RUN_KEY, RUN_VALUE)
-            if cur != cmdline:
+            cur, cwhy = _reg_state("HKCU", RUN_KEY, RUN_VALUE, "str")
+            if cur == UNKNOWN:
+                unknown("run_entry", {"value": UNKNOWN}, cwhy or "")
+            elif cur != cmdline:
                 steps.append({"id": "run_entry", "title": "logon entry %s -> %s" % (RUN_VALUE, cmdline),
                               "old": {"value": cur}, "ops": [_reg_op("HKCU", RUN_KEY, RUN_VALUE, cmdline)]})
     else:
         warns.append("no --project given; the logon entry is not set")
     return steps, warns
+
+
+def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) -> None:
+    """Firewall steps: our Tailscale-only rule (bound to the Tailscale adapter) and the stock RDP rules' Public
+    profile. Fails closed: an unreadable firewall stops setup (strict) instead of being treated as empty."""
+    rules, fwhy = read_firewall()
+    if rules is None:
+        msg = "could not read the firewall rules (%s)" % fwhy
+        if strict:
+            raise SetupError(msg + "; setup stops without changing anything. Run it from an elevated prompt")
+        warns.append(msg + "; the firewall steps are not shown in this dry run")
+        return
+    if not any(r.get("Name") == RULE_NAME and is_tailscale_only(r.get("Remote", "")) and has_tailscale_interface(r)
+               for r in rules):
+        steps.append({
+            "id": "fw_rule", "title": 'firewall rule "%s": TCP 3389 from %s on the %s adapter only'
+                                      % (RULE_DISPLAY, TAILSCALE_RANGE, TAILSCALE_ALIAS),
+            "old": {"name": RULE_NAME},
+            "ops": [_cmd_op(_ps("Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME))),
+                    _cmd_op(_ps("New-NetFirewallRule -Name %s -DisplayName %s -Direction Inbound -Action Allow "
+                                "-Protocol TCP -LocalPort 3389 -RemoteAddress %s -InterfaceAlias %s -Profile Any"
+                                % (_q(RULE_NAME), _q(RULE_DISPLAY), TAILSCALE_RANGE, _q(TAILSCALE_ALIAS))))]})
+    stock = [r for r in rules if r.get("Name", "").startswith("RemoteDesktop-") and _has_public(r.get("Profile", ""))]
+    if stock:
+        entries, ops = [], []
+        for r in stock:
+            prof = r["Profile"].replace(" ", "")
+            if not _valid_profile(prof) or not RULE_NAME_RE.fullmatch(r["Name"]):
+                warns.append("firewall rule %s has an unexpected name or profile (%r); left unchanged"
+                             % (r["Name"], r.get("Profile")))
+                continue
+            keep = [p for p in ("Domain", "Private") if prof.lower() in ("any", "all") or p.lower() in prof.lower()]
+            entries.append({"name": r["Name"], "profile": prof, "enabled": True})
+            if keep:
+                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Profile %s" % (_q(r["Name"]), ",".join(keep)))))
+            else:
+                ops.append(_cmd_op(_ps("Set-NetFirewallRule -Name %s -Enabled False" % _q(r["Name"]))))
+        if entries:
+            steps.append({"id": "fw_stock", "title": "stock Remote Desktop firewall rules (TCP and UDP): "
+                                                     "not on the Public profile",
+                          "old": {"rules": entries}, "ops": ops})
+    other = [r for r in rules if r.get("Name") != RULE_NAME and not r.get("Name", "").startswith("RemoteDesktop-")
+             and not is_tailscale_only(r.get("Remote", ""))]
+    if other:
+        warns.append("other firewall rule(s) also let 3389 in from outside the Tailscale range; setup does not "
+                     "change them, disable or restrict them yourself: " + ", ".join(_rule_label(r) for r in other))
 
 
 def _atomic_write(path: str, data: Dict[str, Any]) -> None:
@@ -640,25 +847,78 @@ def _atomic_write(path: str, data: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+ADMINS, SYSTEM, USERS = "*S-1-5-32-544", "*S-1-5-18", "*S-1-5-32-545"
+
+
+def _secure_undo_dir(d: str) -> None:
+    """Make ``d`` writable only by Administrators and SYSTEM (users may read). OSError if icacls fails, so setup
+    stops before changing anything."""
+    os.makedirs(d, exist_ok=True)
+    for argv in (["icacls", d, "/setowner", ADMINS, "/T", "/C"],
+                 ["icacls", d, "/reset", "/T", "/C"],
+                 ["icacls", d, "/inheritance:r"],
+                 ["icacls", d, "/grant:r", ADMINS + ":(OI)(CI)F", SYSTEM + ":(OI)(CI)F", USERS + ":(OI)(CI)RX"]):
+        rc, out, err = _run(argv)
+        if rc != 0:
+            raise OSError("could not restrict %s to administrators (%s: rc=%s %s)"
+                          % (d, argv[2], rc, (err or out).strip()))
+
+
+def _has_unknown(old: Dict[str, Any]) -> bool:
+    return UNKNOWN in old.values()
+
+
 def save_undo(steps: List[Dict[str, Any]]) -> None:
-    """Merge the old values of ``steps`` into undo.json (first recorded value wins), atomically."""
+    """Merge the old values of ``steps`` into undo.json (first recorded value wins; an ``unknown`` one is replaced
+    by a later real value), atomically, in the administrators-only %ProgramData% folder."""
+    _secure_undo_dir(_undo_dir())
     path = _undo_path()
     doc: Dict[str, Any] = {"version": 1, "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": {}}
     try:
         with open(path, encoding="utf-8") as f:
             prev = json.load(f)
-        if isinstance(prev, dict) and isinstance(prev.get("steps"), dict):
+        if isinstance(prev, dict) and not validate_undo(prev, None):
             doc = prev
     except (OSError, ValueError):
         pass
     for s in steps:
-        doc["steps"].setdefault(s["id"], s["old"])
+        old = doc["steps"].get(s["id"])
+        if old is None or (_has_unknown(old) and not _has_unknown(s["old"])):
+            doc["steps"][s["id"]] = s["old"]
     _atomic_write(path, doc)
 
 
-def _elevated_command(argv: List[str]) -> str:
-    args = " ".join(["-m", "vobank_wake", "setup"] + [a for a in argv if a != "--dry-run"])
-    return "powershell -Command \"Start-Process -Verb RunAs -FilePath '%s' -ArgumentList '%s'\"" % (sys.executable, args)
+def _elevated_command(args: List[str]) -> Tuple[str, str]:
+    """(PowerShell line, manual steps) that run ``python -m vobank_wake <args>`` from an elevated prompt.
+
+    The elevated process starts in the plugin folder (so ``-m vobank_wake`` finds the package) and every argument
+    is quoted for the Windows command line (spaces, apostrophes) and for PowerShell (single quotes doubled).
+    ``cmd /k`` keeps the new window open so the output can be read."""
+    root = _package_root()
+    full = [sys.executable, "-E", "-s", "-m", "vobank_wake"] + list(args)
+    line = subprocess.list2cmdline(full)
+    ps = "Start-Process -Verb RunAs -FilePath cmd.exe -WorkingDirectory %s -ArgumentList %s" % (
+        _q(root), _q('/k "%s"' % line))
+    manual = 'in a Command Prompt opened with "Run as administrator":\n    cd /d "%s"\n    %s' % (root, line)
+    return ps, manual
+
+
+def _print_elevated(args: List[str], what: str) -> None:
+    ps, manual = _elevated_command(args)
+    print("%s needs an elevated (administrator) prompt. Run this in PowerShell:\n  %s\nor, by hand, %s"
+          % (what, ps, manual))
+
+
+def resolve_project(project: str) -> str:
+    """Absolute path of --project, relative paths taken against the caller's folder (``VOBANK_WAKE_CWD`` set by the
+    launchers, which change into the plugin folder). SetupError when it does not exist."""
+    base = os.environ.get("VOBANK_WAKE_CWD") or os.getcwd()
+    if not os.path.isabs(base) or not os.path.isdir(base):
+        raise SetupError("VOBANK_WAKE_CWD is not an existing absolute folder: %s" % base)
+    full = os.path.normpath(os.path.join(base, project))
+    if not os.path.exists(full):
+        raise SetupError("project path does not exist: %s" % full)
+    return full
 
 
 def cmd_setup(argv: List[str]) -> int:
@@ -672,23 +932,38 @@ def cmd_setup(argv: List[str]) -> int:
     if not _is_windows():
         print("setup is Windows-only.")
         return 2
+    if a.project:
+        try:
+            a.project = resolve_project(a.project)
+        except SetupError as e:
+            print("error: %s" % e)
+            return 1
     if not a.dry_run and not _is_admin():
-        print("setup needs an elevated (administrator) prompt. Run:\n  " + _elevated_command(argv))
+        args = ["setup"] + (["--yes"] if a.yes else []) + (["--project", a.project] if a.project else []) \
+            + (["--editor", a.editor] if a.editor != "vs" else [])
+        _print_elevated(args, "setup")
         return 2
-    steps, warns = build_plan(a.project, a.editor)
+    try:
+        steps, warns = build_plan(a.project, a.editor, strict=not (a.dry_run and not _is_admin()))
+    except SetupError as e:
+        print("error: %s" % e)
+        return 1
     for w in warns:
         print("warn: " + w)
-    if not steps:
-        print("nothing to change: everything is already set.")
-        return 0
+    refused = any(w.startswith(REFUSED) for w in warns)
+    todo = [s for s in steps if s["ops"]]
+    if not todo:
+        print("nothing to change: everything is already set." if not refused else
+              "nothing could be changed; see the refusal above.")
+        return 1 if refused else 0
     print("changes %s:" % ("that would be made" if a.dry_run else "to be made"))
-    for s in steps:
+    for s in todo:
         print("* " + s["title"])
         for op in s["ops"]:
             print("    " + _describe(op))
     if a.dry_run:
         print("dry run: nothing was changed.")
-        return 0
+        return 1 if refused else 0
     if not a.yes:
         try:
             ans = input("Apply these changes? Old values are saved to %s [y/N] " % _undo_path())
@@ -697,19 +972,32 @@ def cmd_setup(argv: List[str]) -> int:
         if ans.strip().lower() not in ("y", "yes"):
             print("cancelled, nothing changed.")
             return 1
-    save_undo(steps)
+    try:
+        save_undo(steps)
+    except (OSError, ValueError) as e:
+        print("error: cannot save the undo record, so nothing was changed: %s" % e)
+        return 1
     failed = 0
-    for s in steps:
+    fw_failed = False
+    for s in todo:
+        if s["id"] == "rdp" and fw_failed:
+            failed += 1
+            print("SKIP  %s: a firewall step failed, Remote Desktop is not turned on without it" % s["title"])
+            continue
         for op in s["ops"]:
             err = _exec(op)
             if err:
                 failed += 1
+                fw_failed = fw_failed or s["id"].startswith("fw_")
                 print("FAIL  %s: %s" % (s["title"], err))
                 break
         else:
             print("done  " + s["title"])
     if failed:
-        print("%d step(s) failed; `undo` restores what was recorded." % failed)
+        print("%d step(s) failed or skipped; `undo` restores what was recorded." % failed)
+        return 1
+    if refused:
+        print("setup is incomplete (see the refusal above). Undo with: python -m vobank_wake undo")
         return 1
     print("all done. Undo with: python -m vobank_wake undo")
     return 0
@@ -717,32 +1005,115 @@ def cmd_setup(argv: List[str]) -> int:
 
 # --------------------------------------------------------------------------- undo
 
-def build_undo_ops(doc: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
-    """Inverse operations (title, op) for an undo.json document."""
+def validate_undo(doc: Any, adapters: Optional[List[Dict[str, str]]]) -> List[str]:
+    """Check an undo.json document against an allowlist; returns the problems (empty = safe to use).
+
+    ``adapters`` (the current physical adapters) lets adapter names and devices be matched against reality;
+    None checks the structure only. Nothing read from the file is ever used without passing this."""
+    errs: List[str] = []
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("steps"), dict):
+        return ["not a version 1 undo record"]
+    names = {a.get("Name") for a in adapters} if adapters is not None else None
+    descs = {a.get("Description") for a in adapters} if adapters is not None else None
+
+    def reg_ok(v: Any) -> bool:
+        return v is None or v == UNKNOWN or (type(v) is int and v in (0, 1))
+
+    for sid, st in doc["steps"].items():
+        if not isinstance(st, dict):
+            errs.append("step %r is not an object" % sid)
+        elif sid == "wake_magic":
+            v = st.get("value")
+            if not _clean_name(st.get("adapter")):
+                errs.append("wake_magic: bad adapter name")
+            elif v not in ("Enabled", "Disabled", "Unsupported", UNKNOWN):
+                errs.append("wake_magic: unexpected value %r" % (v,))
+            elif v in ("Enabled", "Disabled") and names is not None and st["adapter"] not in names:
+                errs.append("wake_magic: network adapter %r does not exist on this PC (delete the wake_magic "
+                            "entry from the record as an administrator if the card was removed)" % st["adapter"])
+        elif sid == "wake_device":
+            if not _clean_name(st.get("device")):
+                errs.append("wake_device: bad device name")
+            elif not (type(st.get("armed")) is bool or st.get("armed") == UNKNOWN):
+                errs.append("wake_device: 'armed' must be true or false")
+            elif st.get("armed") is False and descs is not None and st["device"] not in descs:
+                errs.append("wake_device: device %r is not a network adapter of this PC" % st["device"])
+        elif sid == "fast_startup":
+            if not reg_ok(st.get("HiberbootEnabled")) or "HiberbootEnabled" not in st:
+                errs.append("fast_startup: HiberbootEnabled must be 0 or 1")
+        elif sid == "rdp":
+            for k in ("fDenyTSConnections", "UserAuthentication"):
+                if k not in st or not reg_ok(st[k]):
+                    errs.append("rdp: %s must be 0 or 1" % k)
+        elif sid == "fw_rule":
+            if st.get("name") != RULE_NAME:
+                errs.append("fw_rule: unexpected rule name")
+        elif sid == "fw_stock":
+            rl = st.get("rules")
+            if not isinstance(rl, list) or len(rl) > 50:
+                errs.append("fw_stock: bad rule list")
+                continue
+            for r in rl:
+                if not (isinstance(r, dict) and isinstance(r.get("name"), str)
+                        and RULE_NAME_RE.fullmatch(r["name"]) and _valid_profile(r.get("profile"))
+                        and type(r.get("enabled")) is bool):
+                    errs.append("fw_stock: bad rule entry %r" % (r,))
+        elif sid == "run_entry":
+            v = st.get("value")
+            if not (v is None or v == UNKNOWN or (isinstance(v, str) and RUN_VALUE_RE.fullmatch(v))):
+                errs.append("run_entry: the old logon entry is not of the form \"program.exe\" \"target\"")
+        else:
+            errs.append("unknown step %r" % sid)
+    return errs
+
+
+def build_undo_ops(doc: Dict[str, Any]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """Inverse operations (title, op) and warnings for a VALIDATED undo.json document.
+
+    A value recorded as unknown or unsupported is skipped with a warning (nothing was changed for it)."""
     st = doc.get("steps", {})
     ops: List[Tuple[str, Dict[str, Any]]] = []
+    warns: List[str] = []
     w = st.get("wake_magic")
     if w:
-        ops.append(("restore wake on magic packet (%s)" % w["value"], _cmd_op(_ps(
-            "Set-NetAdapterPowerManagement -Name %s -WakeOnMagicPacket %s" % (_q(w["adapter"]), w["value"])))))
+        if w["value"] in ("Enabled", "Disabled"):
+            ops.append(("restore wake on magic packet (%s)" % w["value"], _cmd_op(_ps(
+                "Set-NetAdapterPowerManagement -Name %s -WakeOnMagicPacket %s" % (_q(w["adapter"]), w["value"])))))
+        else:
+            warns.append("skipped wake on magic packet: recorded value is %s (setup did not change it)" % w["value"])
     d = st.get("wake_device")
-    if d and not d.get("armed"):
-        ops.append(("stop %s waking the computer" % d["device"], _cmd_op(["powercfg", "/devicedisablewake", d["device"]])))
+    if d:
+        if d["armed"] is False:
+            ops.append(("stop %s waking the computer" % d["device"],
+                        _cmd_op(["powercfg", "/devicedisablewake", d["device"]])))
+        elif d["armed"] == UNKNOWN:
+            warns.append("skipped the wake-armed device: its state was unknown (setup did not change it)")
     if "fast_startup" in st:
-        ops.append(("restore fast startup", _reg_op("HKLM", POWER_KEY, "HiberbootEnabled",
-                                                    st["fast_startup"]["HiberbootEnabled"])))
+        v = st["fast_startup"]["HiberbootEnabled"]
+        if v == UNKNOWN:
+            warns.append("skipped fast startup: its value was unknown (setup did not change it)")
+        else:
+            ops.append(("restore fast startup", _reg_op("HKLM", POWER_KEY, "HiberbootEnabled", v)))
     if "rdp" in st:
         r = st["rdp"]
-        ops.append(("restore Remote Desktop switch", _reg_op("HKLM", TS_KEY, "fDenyTSConnections", r["fDenyTSConnections"])))
-        ops.append(("restore NLA", _reg_op("HKLM", RDP_TCP_KEY, "UserAuthentication", r["UserAuthentication"])))
+        for title, key, path in (("restore Remote Desktop switch", "fDenyTSConnections", TS_KEY),
+                                 ("restore NLA", "UserAuthentication", RDP_TCP_KEY)):
+            if r[key] == UNKNOWN:
+                warns.append("skipped %s: its value was unknown (setup did not change it)" % key)
+            else:
+                ops.append((title, _reg_op("HKLM", path, key, r[key])))
     ops.append(("remove our firewall rule", _cmd_op(_ps(
         "Remove-NetFirewallRule -Name %s -ErrorAction SilentlyContinue" % _q(RULE_NAME)))))
     for r in st.get("fw_stock", {}).get("rules", []):
         ops.append(("restore firewall rule %s" % r["name"], _cmd_op(_ps(
-            "Set-NetFirewallRule -Name %s -Profile %s -Enabled True" % (_q(r["name"]), r["profile"])))))
+            "Set-NetFirewallRule -Name %s -Profile %s -Enabled %s"
+            % (_q(r["name"]), r["profile"], "True" if r["enabled"] else "False")))))
     old_run = st.get("run_entry", {}).get("value") if "run_entry" in st else None
-    ops.append(("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, old_run)))
-    return ops
+    if old_run == UNKNOWN:
+        warns.append("skipped the logon entry: its old value was unknown (setup did not change it)")
+    else:
+        ops.append(("remove/restore logon entry", _reg_op("HKCU", RUN_KEY, RUN_VALUE, old_run)))
+    return ops, warns
 
 
 def cmd_undo(argv: List[str]) -> int:
@@ -754,10 +1125,12 @@ def cmd_undo(argv: List[str]) -> int:
         print("undo is Windows-only.")
         return 2
     if not a.dry_run and not _is_admin():
-        print("undo needs an elevated (administrator) prompt. Run:\n  "
-              + _elevated_command(argv).replace(" setup", " undo"))
+        _print_elevated(["undo"], "undo")
         return 2
     path = _undo_path()
+    if a.dry_run and not os.path.exists(path) and os.path.exists(_legacy_undo_path()):
+        path = _legacy_undo_path()
+        print("note: reading the per-user copy %s (dry run only; a real undo uses only %s)" % (path, _undo_path()))
     try:
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
@@ -767,7 +1140,23 @@ def cmd_undo(argv: List[str]) -> int:
     except (OSError, ValueError) as e:
         print("cannot read %s: %s" % (path, e))
         return 1
-    ops = build_undo_ops(doc)
+    adapters, awhy = read_adapters()
+    steps_ = doc.get("steps") if isinstance(doc, dict) and isinstance(doc.get("steps"), dict) else {}
+    wm, wd = steps_.get("wake_magic"), steps_.get("wake_device")
+    needs = (isinstance(wm, dict) and wm.get("value") in ("Enabled", "Disabled")) or \
+        (isinstance(wd, dict) and wd.get("armed") is False)
+    if needs and not adapters:
+        errs = validate_undo(doc, None) + ["cannot check the network adapter names (%s)" % (awhy or "no adapters")]
+    else:
+        errs = validate_undo(doc, adapters or None)
+    if errs:
+        print("refusing to undo: %s is not a record this tool wrote (nothing was changed):" % path)
+        for e in errs:
+            print("  - " + e)
+        return 1
+    ops, uwarns = build_undo_ops(doc)
+    for w in uwarns:
+        print("warn: " + w)
     failed = 0
     for title, op in ops:
         print("* " + title)

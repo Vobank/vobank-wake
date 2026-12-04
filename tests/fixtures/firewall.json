@@ -1,1 +1,1 @@
-[{"Name":"RemoteDesktop-UserMode-In-TCP","Display":"Remote Desktop - User Mode (TCP-In)","Profile":"Any","Remote":"Any"}]
+[{"Name":"RemoteDesktop-UserMode-In-TCP","Display":"Remote Desktop - User Mode (TCP-In)","Profile":"Any","Protocol":"TCP","LocalPort":"3389","Remote":"Any","Program":"Any","Service":"Any","Interface":"Any"},{"Name":"RemoteDesktop-UserMode-In-UDP","Display":"Remote Desktop - User Mode (UDP-In)","Profile":"Any","Protocol":"UDP","LocalPort":"3389","Remote":"Any","Program":"Any","Service":"Any","Interface":"Any"}]

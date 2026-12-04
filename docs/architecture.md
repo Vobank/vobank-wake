@@ -35,19 +35,24 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      100.64.0.0/10 (and the stock "Remote Desktop" group rules are off for Public); Tailscale installed and up
      (`tailscale ip -4`); the logon entry for Visual Studio; BIOS items it cannot read are listed as manual steps.
    - setup (needs an elevated prompt; refuses otherwise with the exact command to run): saves every value it changes to
-     `%LOCALAPPDATA%\vobank-wake\undo.json` BEFORE changing it, then enables wake on the wired NIC, turns fast startup
+     `%ProgramData%\vobank-wake\undo.json` (Administrators/SYSTEM write only, ACL set with `icacls` before the file is
+     written; every value read back is checked against an allowlist) BEFORE changing it, then enables wake on the wired NIC, turns fast startup
      off, turns RDP on with NLA, adds the firewall rule "vobank-wake RDP via Tailscale" (TCP 3389, remote
-     100.64.0.0/10, profiles any) and disables the stock RDP rules' Public profile, writes the logon entry
+     100.64.0.0/10, `-InterfaceAlias Tailscale`, profiles any; the RDP and firewall steps are refused while no
+     `Tailscale` adapter exists) and disables the Public profile of the stock RDP rules (TCP and UDP), writes the logon entry
      (HKCU Run "vobank-wake-open" → `devenv.exe "<solution or folder>"`, found via vswhere; or VS Code `code <folder>`).
      `--dry-run` prints every command without running it. Each step is idempotent.
-   - undo restores exactly what undo.json recorded and removes our rule and Run entry.
+   - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
+     firewall cannot be read. undo restores exactly what undo.json recorded (unknown/unsupported values are skipped
+     with a warning) and removes our rule and Run entry.
    - All system commands go through one runner (`_run(argv)`), so tests replace it with a fake and assert the argv.
 3. `vobank_wake/relay.py` — the always-on helper (Linux, Termux, macOS, Windows; stdlib only):
    - `relay init --mac <PC MAC> [--pc-host <tailscale name or IP>] [--broadcast <addr>]` writes the config
      `~/.config/vobank-wake/relay.json` (0600) with a fresh 32-byte secret, prints a pairing link + QR (text QR, as
      autopilot-remote does) for the phone.
-   - `relay serve [--bind <addr>] [--port 8765]`: binds to the Tailscale address by default (refuses 0.0.0.0 unless
-     `--lan` is given explicitly). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
+   - `relay serve [--bind <addr>] [--port 8765]`: binds to the Tailscale address by default (without `--lan` only 100.64.0.0/10 or
+     loopback is accepted; 0.0.0.0, LAN addresses and names are refused). The address comes from `tailscale ip -4`, else
+     from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
      `ms-rd:`/`rdp://full%20address=s:<pc>` link), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
      PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
      `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
@@ -57,8 +62,8 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
    - The web page is in 12 languages (en ru de es fr ja ko pl pt-BR tr uk zh-CN), dark/light like autopilot-remote.
 4. `vobank_wake/__main__.py` — CLI: `python -m vobank_wake {doctor,setup,undo,wake,relay}`; `wake --mac … [--broadcast
    …]` sends a packet from any machine on the LAN (and is what router-less users can run from an always-on PC).
-5. Router path (no relay): docs per common router (FRITZ!Box, Keenetic, ASUS, TP-Link, MikroTik, OpenWrt) — where its
-   WOL button is; `doctor` prints the MAC to enter there. ISP cable boxes (Vodafone/UPC Connect Box …) usually have no
+5. Router path (no relay): `docs/routers.md` gives honest pointers per common router (FRITZ!Box, Keenetic, ASUS,
+   TP-Link, MikroTik, OpenWrt) to where its WOL feature usually is, without exact menu paths; `doctor` prints the MAC to enter there. ISP cable boxes (Vodafone/UPC Connect Box …) usually have no
    WOL → relay.
 6. Plugin: `.claude-plugin/plugin.json` (name `wake`), skill `/wake:setup` (guides the user through doctor → setup →
    BIOS → Tailscale → relay/router → test, asks before every system change), launcher `launcher/vobank-wake(.cmd)`.
