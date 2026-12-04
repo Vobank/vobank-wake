@@ -42,7 +42,9 @@ RESPONSE_CAP = 256 * 1024        # bytes read from the mailbox; complete lines u
 DEFAULT_GRACE = 15               # minutes added to ``every``: a wake message older than that is dropped
 HOLD_STEP = 5                    # seconds between stop-file / suspend checks while holding
 SUSPEND_JUMP = 90                # a wall-clock jump larger than this (seconds) means the PC slept
-SLEEP_GAP = 60                   # Windows: tick count minus unbiased interrupt time above this (s) = the PC slept
+SLEEP_GAP = 5                    # Windows: tick count minus unbiased interrupt time above this (s) = the PC slept
+                                 # (one clock source, so only sleep separates them; a short sleep before the next
+                                 # trigger must still end the hold)
 NET_RETRY_SECONDS = 45           # the network may not be up right after a wake
 NET_RETRY_STEP = 5
 ACK_TEXT = "PC is awake"

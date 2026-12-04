@@ -110,8 +110,9 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   `<System32>\schtasks.exe /Create /XML` (XML generated here: TimeTrigger repeating every N min, `WakeToRun`, battery
   flags off, `IgnoreNew`, InteractiveToken + LeastPrivilege: only while the user is logged on, no password, no admin).
   Command: `<python(w)> -E -s -m vobank_wake checkin run`, working dir = plugin folder, all paths absolute.
-  ExecutionTimeLimit is stay + 1 h (not 5 min): the process itself holds the PC awake after a wake, and a shorter
-  limit would kill it; `IgnoreNew` skips the repetitions that fall inside the hold.
+  ExecutionTimeLimit is a fixed 24 h (not 5 min): the process itself holds the PC awake after a wake (one run may hold
+  several times after sleeps; its holds share 22 h), and a shorter limit would kill it; `IgnoreNew` skips the
+  repetitions that fall inside the hold.
 - `checkin run`: GET `<server>/<topic>/json?poll=1&since=<last id | (2 x every + wake_grace) m>` (https only, 10 s timeout, TLS verified, no
   redirect to http, 256 KiB cap, retries for ~45 s while the network comes up). A message whose text equals the word
   exactly and that is not the handled one nor older than it wakes: `last_id` is saved first, an ack "PC is awake" is
@@ -125,7 +126,7 @@ For a PC that sleeps (S3/S0ix) instead of shutting down; `vobank_wake/checkin.py
   than 2 x `every` + `wake_grace` (15) min is dropped but marked seen; its age uses the poll response's HTTP `Date`
   (PC clock if absent). The hold loop steps 5 s; each step checks the stop
   file (`checkin release` / `disable` create it; no process killing) and sleep: Windows `GetTickCount64` minus
-  `QueryUnbiasedInterruptTime` growing > 60 s = the PC slept (immune to clock corrections; elsewhere wall vs monotonic,
+  `QueryUnbiasedInterruptTime` growing > 5 s = the PC slept (immune to clock corrections; elsewhere wall vs monotonic,
   jump > 90 s): release, then check the mailbox once more at once (the trigger that woke the PC was
   skipped while this run held: IgnoreNew), so a press made during that sleep is answered without another interval. One
   task run may hold several times this way; the task limit is a fixed 24 h and the holds of one run share 22 h. Check-in targets S3 sleep: with Modern Standby (S0ix) the unbiased clock may keep

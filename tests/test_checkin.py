@@ -460,6 +460,23 @@ class HoldTests(Base):
         with open(C.log_path(), encoding="utf-8") as f:
             self.assertIn("message p2", f.read())
 
+    def test_holds_of_one_run_share_the_budget(self):
+        c = self.cfg(stay=12.0)
+        self.body = msg("p1", c["word"], self.now).encode()
+        asked = []
+        seq = iter(["slept", "slept", "slept"])
+
+        def hold(h):
+            asked.append(h)
+            self.now += h * 3600                                   # the hold used all it was given
+            self.body = msg("p%d" % (len(asked) + 1), c["word"], int(self.now)).encode()   # pressed again
+            return next(seq)
+        with mock.patch.object(C, "keep_awake", side_effect=hold):
+            C.run_check(c)
+        self.assertEqual(asked[0], 12.0)
+        self.assertAlmostEqual(asked[1], C.RUN_BUDGET_H - 12.0, places=3)   # only what is left of the run's budget
+        self.assertEqual(len(asked), 2)                                    # then the run ends, never past the limit
+
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")
