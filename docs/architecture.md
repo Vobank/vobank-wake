@@ -109,6 +109,9 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
   Requests are signed (no token on the wire), replayed requests rejected, wakes rate-limited and logged.
 - setup changes system settings only after the user's explicit yes, with an exact undo; it never touches passwords,
   accounts or BitLocker; it never disables the firewall, only adds one narrow rule.
+- Limit: the elevated command runs Python and the plugin from folders the user can write to, so a non-admin process
+  that can change those files could change what runs elevated. The HKLM record protects the undo data, not the code.
+  For a stronger setup, install Python for all users and the plugin to a folder only administrators can write.
 
 ## Tests
 unittest, stdlib: magic packet bytes; MAC parsing; signing vectors shared with autopilot-remote; relay endpoints over a

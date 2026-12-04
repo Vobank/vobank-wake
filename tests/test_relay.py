@@ -265,6 +265,27 @@ class Endpoints(ServerCase):
         self.assertEqual(calls, [1])
         self.assertFalse(log.exists())   # nothing logged here: try_wake logs the failure it re-raises
 
+    def test_second_bind_on_same_port_fails(self):
+        port = self.srv.server_address[1]
+        with self.assertRaises(OSError):
+            relay.make_server(self.relay, "127.0.0.1", port)
+
+    def test_serve_busy_port_clear_error(self):
+        import contextlib
+        import io
+        port = self.srv.server_address[1]
+        path = Path(self.tmp.name) / "busy.json"
+        path.write_text(json.dumps({"mac": MAC, "secret": SECRET}))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = relay.main(["serve", "--bind", "127.0.0.1", "--port", str(port), "--config", str(path)])
+        self.assertEqual(rc, 2)
+        self.assertIn("port %d is already in use (another relay running?)" % port, err.getvalue())
+
+    def test_log_path_next_to_config(self):
+        p = Path(self.tmp.name) / "alt" / "relay.json"
+        self.assertEqual(relay.log_path(p), p.parent / "wake.log")
+
     def test_connection_cap_closes_extra_connections(self):
         srv = relay.make_server(self.relay, "127.0.0.1", 0, max_connections=2, admit_wait=0.3)
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -716,7 +737,7 @@ class Round9(ServerCase):
         import contextlib
         import io
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             rc = relay.main(list(argv))
         return rc, buf.getvalue()
 

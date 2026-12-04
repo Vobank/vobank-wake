@@ -1074,6 +1074,20 @@ def _print_elevated(args: List[str], what: str) -> None:
           'Prompt opened with "Run as administrator":\n  %s' % (what, ps, manual))
 
 
+def _print_dry_run_elevated(a: argparse.Namespace) -> None:
+    """After a non-admin dry run: the exact elevated command (no --yes), and where the full list is approved."""
+    args = ["setup"] + (["--project", a.project] if a.project else []) + (["--editor", a.editor] if a.editor != "vs" else [])
+    try:
+        ps, manual = _elevated_command(args)
+    except SetupError as e:
+        print("the elevated command cannot be printed safely: %s" % e)
+        return
+    print('To apply, run this in PowerShell:\n  %s\nor, by hand, in a Command Prompt opened with "Run as '
+          'administrator":\n  %s' % (ps, manual))
+    print("The full list, including the firewall and Remote Desktop steps, is shown at the [y/N] prompt of that "
+          "elevated run.")
+
+
 def resolve_project(project: str) -> str:
     """Absolute path of --project, relative paths taken against the caller's folder (``VOBANK_WAKE_CWD`` set by the
     launchers, which change into the plugin folder). SetupError when it does not exist."""
@@ -1309,6 +1323,8 @@ def cmd_setup(argv: List[str]) -> int:
             print("    " + _describe(op))
     if a.dry_run:
         print("dry run: nothing was changed.")
+        if not _is_admin():
+            _print_dry_run_elevated(a)
         return 1 if refused else 0
     if not a.yes:
         try:

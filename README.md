@@ -108,6 +108,7 @@ If a request fails with *the relay has just started*, the page waits a few secon
 - The relay can do two things: send a magic packet and say whether the PC is up. Requests are signed (the secret never
   travels), replays are refused, wakes are rate-limited (6 per 10 minutes) and logged.
 - Setup never touches passwords, accounts or BitLocker and never turns the firewall off; the firewall check flags the rules that can let Remote Desktop in (inbound, enabled, Allow rules that can reach TCP/UDP 3389, read from the active policy store), not every open port; `undo` restores every value it recorded (a step it has to skip is named in its output). Its record lives in the registry under HKLM (administrators only), and every value is checked against an allowlist before use.
+- Limit: the elevated command runs Python and the plugin from folders you can write to, so a non-admin process that can change those files could change what runs elevated; the HKLM record protects the undo data, not the code. For a stronger setup, install Python for all users and the plugin to a folder only administrators can write.
 - Your Windows password is typed into the Remote Desktop app only; this tool never sees or stores it.
 
 ## Tests

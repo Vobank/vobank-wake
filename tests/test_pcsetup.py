@@ -265,6 +265,25 @@ class SetupTests(Base):
         self.assertEqual(self.reg.writes, [])
         self.assertFalse(self.undo_exists())
 
+    def test_non_admin_dry_run_prints_elevated_command_without_yes(self):
+        self.admin = False
+        with mock.patch.object(P, "_current_user", lambda: "PC\\alice"):
+            rc, out = self.call("setup", "--dry-run", "--project", self.proj)
+            want = P._elevated_command(["setup", "--project", self.proj])
+        self.assertEqual(rc, 0)
+        self.assertIn(want[0], out)
+        self.assertIn(want[1], out)
+        self.assertIn("--for-user", out)
+        self.assertNotIn("--yes", out)
+        self.assertIn("The full list, including the firewall and Remote Desktop steps, is shown at the [y/N] prompt "
+                      "of that elevated run.", out)
+
+    def test_admin_dry_run_prints_no_elevated_command(self):
+        self.admin = True
+        rc, out = self.call("setup", "--dry-run", "--project", self.proj)
+        self.assertNotIn("elevated run", out)
+        self.assertNotIn("Start-Process", out)
+
     def test_dry_run_with_unreadable_firewall_does_not_claim_rdp_on(self):
         self.admin = False
 

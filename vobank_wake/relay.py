@@ -22,6 +22,7 @@ The relay never runs commands from requests and never starts a shell.
 """
 
 import argparse
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -123,8 +124,10 @@ def config_path() -> Path:
     return Path.home() / ".config" / "vobank-wake" / "relay.json"
 
 
-def log_path() -> Path:
-    """``~/.local/state/vobank-wake/wake.log``."""
+def log_path(config: Optional[Path] = None) -> Path:
+    """``~/.local/state/vobank-wake/wake.log``; with an explicit config file, ``wake.log`` next to that file."""
+    if config is not None:
+        return Path(config).parent / "wake.log"
     return Path.home() / ".local" / "state" / "vobank-wake" / "wake.log"
 
 
@@ -470,6 +473,13 @@ class BoundedServer(ThreadingHTTPServer):
     not per read): when it passes, the socket is shut down, so a slow client (slowloris) cannot hold a slot."""
 
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second process bind a port that is already listening: never set it there.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, addr: Any, handler: Any, max_connections: int = MAX_CONNECTIONS,
                  per_ip: int = MAX_PER_IP, deadline: float = CONNECTION_DEADLINE,
@@ -758,10 +768,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     port = args.port or cfg_port(cfg)
-    relay = Relay(cfg, config_file=cfg_path)
+    relay = Relay(cfg, config_file=cfg_path, wake_log=log_path(cfg_path) if args.config else None)
     try:
         srv = make_server(relay, bind, port)
     except OSError as e:
+        if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, "winerror", None) in (10048, 10013):
+            print(f"error: port {port} is already in use (another relay running?)", file=sys.stderr)
+            return 2
         print(f"error: cannot listen on {bind}:{port}: {e}", file=sys.stderr)
         return 2
     print(f"vobank-wake relay listening on http://{bind}:{port}/ (every API request must be signed). Ctrl+C stops.")
