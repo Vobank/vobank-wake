@@ -243,7 +243,7 @@ def _holder_alive(h: Dict[str, Any]) -> bool:
     if not isinstance(rec, int) or isinstance(rec, bool):
         return True
     cur = _proc_start(h["pid"])
-    return cur is None or cur == rec
+    return cur == rec   # a creation time was recorded: a process we cannot read is not our holder
 
 
 def _pid_alive(pid: int) -> bool:
@@ -520,7 +520,10 @@ def poll_once(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     body = _http_get(poll_url(cfg), HTTP_TIMEOUT, RESPONSE_CAP)
     server_now = getattr(body, "date", None)
     if cfg.get("baseline_source") == "pc" and server_now is not None:
-        cfg["baseline_time"], cfg["baseline_source"] = int(server_now) - 60, "server"   # the PC clock may be off
+        # the PC clock may be off: keep the moment of enable, moved onto the server's clock by the measured offset
+        # (replacing it with "now" would drop a press made between an offline enable and this first good poll)
+        cfg["baseline_time"] = int(cfg["baseline_time"] + (server_now - _now())) - 60
+        cfg["baseline_source"] = "server"
     floor = [t for t in (cfg.get("last_msg_time"), cfg.get("baseline_time")) if t is not None]
     dropped: List[Dict[str, Any]] = []
     wake, newest = parse_messages(body, cfg["word"], cfg.get("last_id"), max(floor) if floor else None, dropped)

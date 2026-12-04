@@ -568,6 +568,22 @@ class FastClockTests(Base):
         c = C.load_config()
         self.assertEqual((c["baseline_time"], c["baseline_source"]), (real + 20 - 60, "server"))
 
+    def test_press_between_offline_enable_and_first_good_poll_is_kept(self):
+        real = self.now
+        self.get_error = "down"
+        self.assertEqual(self.cli("enable")[0], 0)     # offline: PC-clock baseline at real
+        self.get_error = None
+        c = C.load_config()
+        self.now = real + 600                          # first good poll 10 min after enable
+        body = C._Body(msg("p2", c["word"], real + 120).encode())   # pressed 2 min after enable
+        body.date = float(real + 600)
+        self.body = body
+        self.assertEqual(C.run_check(c, stay=0), "woke")
+
+    def test_unreadable_process_with_recorded_ctime_is_not_the_holder(self):
+        with mock.patch.object(C, "_pid_alive", return_value=True), mock.patch.object(C, "_proc_start", return_value=None):
+            self.assertFalse(C._holder_alive({"pid": 4, "ctime": 5}))
+
     def test_baseline_drop_is_logged(self):
         c = self.cfg(baseline_time=self.now - 5, baseline_source="server")
         self.body = msg("o", "wake-abcdefgh", self.now - 6).encode()
