@@ -46,10 +46,10 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
    - A value that cannot be read is recorded as unknown and left unchanged; setup stops without changes when the
      firewall cannot be read. undo restores every value the record holds (skipped or unknown ones are named in its output), validated step by step (an unknown or unsupported
      value, or a stale step such as a renamed adapter, is skipped with a warning, the rest is restored, exit code 1),
-     removes our rule and Run entry, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads the HKLM record only and writes nothing.
+     removes our firewall rule, and touches the Run entry only when its record wrote it and the entry is unchanged since, then renames the value to `undo-done-<timestamp>`. `undo --dry-run` reads the HKLM record only and writes nothing.
    - `setup --logon-only` / `undo --logon-only` (no administrator) use a SEPARATE minimal record, because HKCU is
      writable by the user: `HKCU\Software\Vobank\vobank-wake` value `logon-undo` holding only
-     `{"run_entry": {"value": <old Run value>}}`. `undo --logon-only` reads only that value, refuses any other key
+     `{"run_entry": {"value": <old Run value>, "wrote": <value setup wrote>}}`. `undo --logon-only` reads only that value, refuses any other key
      (nothing changed), validates the old value against the Run allowlist and its operations can touch only the HKCU
      Run entry `vobank-wake-open`; it never reads the HKLM record, and the full `undo` never reads HKCU.
    - Firewall rules are judged one way, by `reach()`, whether they are stock `RemoteDesktop-*` rules or someone else's.
@@ -83,11 +83,11 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      loopback is accepted; 0.0.0.0, LAN addresses and names are refused). The address comes from `tailscale ip -4`, else
      from `connect()` on a UDP socket to 100.100.100.100:53 (Termux has no CLI), accepted only when a TCP connect to
      100.100.100.100:53 succeeds within 1 s (a carrier CGNAT address is also in 100.64/10). IPv6 `--bind` is refused.
-     At most 32 connections, 12 per client address (an extra one waits up to 2 s for a slot, then is closed), each with a 10 s overall deadline (slowloris). Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
+     At most 32 connections in total and 12 per client address; an extra one waits up to 2 s for a slot (at most 64 waiting in total, 4 per address; more are closed at once), then is closed; each connection has a 10 s overall deadline (slowloris). `--wait-tailscale <s>` retries the address lookup every 5 s for up to s seconds (default 0). The running relay re-reads the config when its mtime/size change; an unusable file means every request is refused (fail closed), so `relay init --force` revokes a lost phone at once. Endpoints: `GET /` the small web page (button "Turn on PC", status, "Connect" =
      `rdp://full%20address=s:<pc>` link, built from the configured PC host), `GET /api/status` → `{"pc":"up|down","since":…}` (TCP connect to
      PC:3389 with 1.5 s timeout, cached 3 s), `POST /api/wake` → sends 3 magic packets 1 s apart, returns
      `{"sent":true}`; rate limit 6 wakes / 10 min; every request signed exactly like autopilot-remote (HMAC-SHA256
-     over timestamp, nonce, method, path, body hash; nonces remembered 10 min; clock skew ±120 s) — reuse its `sign.js`
+     over timestamp, nonce, method, path, body hash; nonces remembered 10 min; clock window: a request dated up to 120 s before the relay's clock is accepted, one dated more than 10 s ahead is refused, and so is one dated before the relay started (+10 s)) — reuse its `sign.js`
      and the server-side check algorithm (copy, credited). Log of wakes (time, client address) in
      `~/.local/state/vobank-wake/wake.log`. Never runs commands from requests; no shell.
    - The web page is in 12 languages (en ru de es fr ja ko pl pt-BR tr uk zh-CN), dark/light like autopilot-remote.

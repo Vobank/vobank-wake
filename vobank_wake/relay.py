@@ -165,12 +165,12 @@ class Relay:
 
     def __init__(self, cfg: Dict[str, Any], wake_fn: Optional[Callable[[bytes, str], None]] = None,
                  status_fn: Optional[Callable[[str, int], bool]] = None, clock: Callable[[], float] = time.time,
-                 wake_log: Optional[Path] = None, web_dir: Path = WEB_DIR, started: Optional[float] = None) -> None:
-        self.secret: str = cfg["secret"]
-        self.mac = magic.parse_mac(cfg["mac"])
-        self.pc_host: str = cfg.get("pc_host") or ""
-        self.broadcast: str = cfg.get("broadcast") or magic.DEFAULT_BROADCAST
-        self.rdp_port: int = int(cfg.get("rdp_port") or RDP_PORT)
+                 wake_log: Optional[Path] = None, web_dir: Path = WEB_DIR, started: Optional[float] = None,
+                 config_file: Optional[Path] = None) -> None:
+        self._apply(cfg)
+        # with a config file the relay re-reads it when its mtime/size change (`relay init --force` on a lost phone)
+        self.config_file = config_file
+        self._cfg_stat = self._stat_key() if config_file else None
         self.wake_fn = wake_fn or self._default_wake
         self.status_fn = status_fn or self._tcp_up
         self.clock = clock
@@ -182,6 +182,40 @@ class Relay:
         self.wakes: Deque[float] = deque()
         self._status: Optional[Dict[str, Any]] = None
         self._status_at = 0.0
+
+    def _apply(self, cfg: Dict[str, Any]) -> None:
+        self.secret: Optional[str] = cfg["secret"]
+        self.mac = magic.parse_mac(cfg["mac"])
+        self.pc_host: str = cfg.get("pc_host") or ""
+        self.broadcast: str = cfg.get("broadcast") or magic.DEFAULT_BROADCAST
+        self.rdp_port: int = int(cfg.get("rdp_port") or RDP_PORT)
+
+    def _stat_key(self) -> Optional[tuple]:
+        try:
+            st = os.stat(str(self.config_file))
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def refresh(self) -> None:
+        """Cheap per-request check: when the config file's mtime/size differ from what was loaded, load it again.
+        An unusable or missing file leaves NO secret (every request is refused: fail closed), never the old one."""
+        if self.config_file is None:
+            return
+        key = self._stat_key()
+        with self.lock:
+            if key == self._cfg_stat and key is not None:
+                return
+            self._cfg_stat = key
+            try:
+                if key is None:
+                    raise ValueError("config file missing")
+                cfg = load_config(self.config_file)
+                self._apply(cfg)
+            except (SystemExit, ValueError, KeyError, TypeError):
+                self.secret = None
+                return
+            self.nonces.clear()   # a new secret starts with a clean replay memory
 
     def _default_wake(self, mac: bytes, broadcast: str) -> None:
         """First packet now (an OSError reaches the caller, who answers 502); the other two, 1 s apart, in a thread
@@ -208,8 +242,8 @@ class Relay:
         """Check the signature from the headers alone (autopilot-remote's `Remote.verify`): format, clock window,
         HMAC, then each nonce once."""
         ts, nonce, sig = (headers.get(h, "") or "" for h in ("X-AR-Time", "X-AR-Nonce", "X-AR-Sig"))
-        if not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
-                and re.fullmatch(r"[0-9a-f]{64}", sig)):
+        if self.secret is None or not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                                      and re.fullmatch(r"[0-9a-f]{64}", sig)):
             return False
         t = int(ts)
         if t < now - SIG_WINDOW or t > now + FUTURE_SKEW:
@@ -232,8 +266,8 @@ class Relay:
         """A correctly signed request refused only because the relay has just (re)started: not a pairing problem
         (autopilot-remote's `signed_while_starting`). Consumes no nonce."""
         ts, nonce, sig = (headers.get(h, "") or "" for h in ("X-AR-Time", "X-AR-Nonce", "X-AR-Sig"))
-        if not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
-                and re.fullmatch(r"[0-9a-f]{64}", sig)):
+        if self.secret is None or not (re.fullmatch(r"\d{1,12}", ts) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                                      and re.fullmatch(r"[0-9a-f]{64}", sig)):
             return False
         t = int(ts)
         return (now - SIG_WINDOW <= t <= now + FUTURE_SKEW and t <= self.started + FUTURE_SKEW
@@ -305,8 +339,9 @@ def make_handler(relay: Relay):
                 self.send_header(k, v)
             if self.path.startswith("/api/"):
                 nonce = self.headers.get("X-AR-Nonce", "") or ""
-                if re.fullmatch(r"[0-9a-f]{32}", nonce):
-                    self.send_header("X-AR-Reply-Sig", reply_signature(relay.secret, nonce, int(status), body))
+                secret = relay.secret
+                if secret and re.fullmatch(r"[0-9a-f]{32}", nonce):
+                    self.send_header("X-AR-Reply-Sig", reply_signature(secret, nonce, int(status), body))
                 for k, v in CORS_HEADERS.items():
                     self.send_header(k, v)
             for k, v in (extra or {}).items():
@@ -321,6 +356,7 @@ def make_handler(relay: Relay):
 
         def _authorized(self, body_sha: str) -> bool:
             now = relay.clock()
+            relay.refresh()
             if relay.verify(self.command, self.path, self.headers, body_sha, now):
                 return True
             self.close_connection = True
@@ -331,9 +367,10 @@ def make_handler(relay: Relay):
             reply: Dict[str, Any] = {"error": "not signed with this relay's secret: pair the app again",
                                      "code": "unauthorized"}
             nonce = self.headers.get("X-AR-Nonce", "") or ""
-            if re.fullmatch(r"[0-9a-f]{32}", nonce):   # signed clock, so a phone with a wrong clock can correct itself
+            secret = relay.secret
+            if secret and re.fullmatch(r"[0-9a-f]{32}", nonce):   # signed clock, so a phone with a wrong clock can correct itself
                 reply["now"] = int(now)
-                reply["now_sig"] = hmac.new(relay.secret.encode("utf-8"), f"clock\n{nonce}\n{int(now)}".encode(),
+                reply["now_sig"] = hmac.new(secret.encode("utf-8"), f"clock\n{nonce}\n{int(now)}".encode(),
                                             hashlib.sha256).hexdigest()
             self._json(HTTPStatus.UNAUTHORIZED, reply)
             return False
@@ -571,6 +608,22 @@ def resolve_bind(bind: Optional[str], lan: bool, tailscale: Callable[[], Optiona
     return ip
 
 
+def resolve_wait_bind(bind: Optional[str], lan: bool, wait: float = 0,
+                      tailscale: Callable[[], Optional[str]] = tailscale_ipv4,
+                      sleep: Callable[[float], None] = time.sleep,
+                      monotonic: Callable[[], float] = time.monotonic, step: float = 5.0) -> str:
+    """`resolve_bind`, but when the only problem is a missing Tailscale address, retry the detection every `step`
+    seconds for up to `wait` seconds (the relay is often started at boot, before Tailscale is up). 0 = no waiting."""
+    end = monotonic() + max(0.0, wait)
+    while True:
+        try:
+            return resolve_bind(bind, lan, tailscale)
+        except BindError:
+            if bind or lan or monotonic() + step > end:
+                raise
+        sleep(step)
+
+
 # ------------------------------------------------------------------------------------------- pairing
 def pairing_links(host: str, port: int, secret: str) -> Dict[str, str]:
     """The web link (secret in the fragment) and the app link, for the relay at host:port."""
@@ -623,7 +676,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     host = args.host or old.get("public_host") or tailscale_ipv4()
     cfg = {"mac": mac, "secret": secret, "pc_host": args.pc_host or old.get("pc_host") or "",
            "broadcast": args.broadcast or old.get("broadcast") or magic.DEFAULT_BROADCAST,
-           "port": args.port, "public_host": host or ""}
+           "port": args.port or int(old.get("port") or DEFAULT_PORT), "public_host": host or ""}
     write_private(path, json.dumps(cfg, indent=2) + "\n")
     print(f"Wrote {path}" + (" (existing secret kept; use --force for a new one)" if old.get("secret") == secret else ""))
     print_pairing(cfg, path=path)
@@ -638,14 +691,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config) if args.config else None)
+    cfg_path = Path(args.config) if args.config else config_path()
+    cfg = load_config(cfg_path)
     try:
-        bind = resolve_bind(args.bind, args.lan)
+        bind = resolve_wait_bind(args.bind, args.lan, args.wait_tailscale)
     except BindError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     port = args.port or int(cfg.get("port") or DEFAULT_PORT)
-    relay = Relay(cfg)
+    relay = Relay(cfg, config_file=cfg_path)
     try:
         srv = make_server(relay, bind, port)
     except OSError as e:
@@ -670,13 +724,15 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--pc-host", help="PC's Tailscale name or IP (for the status check and the Connect button)")
     p.add_argument("--broadcast", help="broadcast address (default 255.255.255.255)")
     p.add_argument("--host", help="address the phone uses to reach this relay (default: this Tailscale IP)")
-    p.add_argument("--port", type=_port, default=DEFAULT_PORT)
+    p.add_argument("--port", type=_port, help=f"port (default: the existing config's, else {DEFAULT_PORT})")
     p.add_argument("--force", action="store_true", help="create a new secret even if a config exists")
     p.add_argument("--config", help=argparse.SUPPRESS)
     p = sub.add_parser("serve", help="run the relay")
     p.add_argument("--bind", help="address to listen on (default: the Tailscale IPv4)")
     p.add_argument("--port", type=_port, help=f"port (default: config value or {DEFAULT_PORT})")
     p.add_argument("--lan", action="store_true", help="allow listening on all interfaces / a LAN address (less safe)")
+    p.add_argument("--wait-tailscale", type=float, default=0, metavar="SECONDS",
+                   help="if no Tailscale address is found, retry every 5 s for up to this long (default 0: exit at once)")
     p.add_argument("--config", help=argparse.SUPPRESS)
     p = sub.add_parser("status", help="show the config path, PC, bind and the pairing link again")
     p.add_argument("--config", help=argparse.SUPPRESS)

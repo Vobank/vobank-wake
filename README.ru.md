@@ -66,16 +66,20 @@ pkg install python
 git clone https://github.com/Vobank/vobank-wake && cd vobank-wake
 python -m vobank_wake relay init --mac AA:BB:CC:DD:EE:FF --pc-host my-pc
 termux-wake-lock
-python -m vobank_wake relay serve
+python -m vobank_wake relay serve --wait-tailscale 120
 ```
 `termux-wake-lock` не даёт Android усыпить Termux (отключите также оптимизацию батареи для Termux и Tailscale). Чтобы
 relay запускался после перезагрузки, создайте `~/.termux/boot/vobank-wake`:
 ```
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock
-cd ~/vobank-wake && python -m vobank_wake relay serve >> ~/vobank-wake-relay.log 2>&1
+cd ~/vobank-wake
+while true; do
+  python -m vobank_wake relay serve --wait-tailscale 120 >> ~/vobank-wake-relay.log 2>&1
+  sleep 30
+done
 ```
-и выполните `chmod +x ~/.termux/boot/vobank-wake`; один раз откройте Termux:Boot, чтобы Android это разрешил.
+После перезагрузки relay ждёт Tailscale (`--wait-tailscale 120` повторяет поиск адреса каждые 5 с до 120 с); если он всё же завершился, цикл запустит его снова через 30 с. Затем выполните `chmod +x ~/.termux/boot/vobank-wake`; один раз откройте Termux:Boot, чтобы Android это разрешил.
 
 **Raspberry Pi / любой Linux (служба systemd --user).** После `relay init` создайте
 `~/.config/systemd/user/vobank-wake.service`:
@@ -86,7 +90,7 @@ After=network-online.target tailscaled.service
 
 [Service]
 WorkingDirectory=%h/vobank-wake
-ExecStart=/usr/bin/python3 -m vobank_wake relay serve
+ExecStart=/usr/bin/python3 -m vobank_wake relay serve --wait-tailscale 120
 Restart=on-failure
 RestartSec=10
 
@@ -95,7 +99,9 @@ WantedBy=default.target
 ```
 затем `systemctl --user daemon-reload && systemctl --user enable --now vobank-wake` и, чтобы служба работала без входа
 в систему, `sudo loginctl enable-linger $USER`. Журнал: `journalctl --user -u vobank-wake`. Если Tailscale поднимается
-позже relay (без адреса Tailscale relay завершается), `Restart=on-failure` запустит его снова.
+позже relay (relay ждёт его до 120 с и завершается), `Restart=on-failure` запустит его снова.
+
+**Потеряли телефон?** Выполните `relay init --force` на устройстве с relay: старая привязка перестаёт работать сразу (работающий relay перечитывает конфиг при следующем запросе, перезапуск не нужен); привяжите новый телефон по новому QR.
 
 Если запрос не прошёл с сообщением «relay только что запустился», страница сама подождёт несколько секунд и повторит.
 

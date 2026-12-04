@@ -937,8 +937,9 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
                                 "-Protocol TCP -LocalPort 3389 -RemoteAddress %s -InterfaceAlias %s -Profile Any"
                                 % (_q(RULE_NAME), _q(RULE_DISPLAY), TAILSCALE_RANGE, _q(TAILSCALE_ALIAS))))]})
     stock = [r for r in rules if r.get("Name", "").startswith("RemoteDesktop-") and _has_public(r.get("Profile", ""))]
+    entries: Dict[str, Any] = {}
     if stock:
-        entries, ops = {}, []
+        ops = []
         for r in stock:
             prof = r["Profile"].replace(" ", "")
             if not _valid_profile(prof) or not RULE_NAME_RE.fullmatch(r["Name"]):
@@ -957,7 +958,7 @@ def _plan_firewall(steps: List[Dict[str, Any]], warns: List[str], strict: bool) 
     return [r for r in rules if r.get("Name") != RULE_NAME
             and r.get("Reach") == YES and not is_tailscale_only(r.get("Remote", ""))
             and not has_tailscale_interface(r)
-            and not (r.get("Name", "").startswith("RemoteDesktop-") and r in stock)]
+            and r.get("Name") not in entries]
 
 
 # Where the individual items of a step live in its record: a key holding {name: value}, or None when the keys of

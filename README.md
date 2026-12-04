@@ -64,16 +64,20 @@ pkg install python
 git clone https://github.com/Vobank/vobank-wake && cd vobank-wake
 python -m vobank_wake relay init --mac AA:BB:CC:DD:EE:FF --pc-host my-pc
 termux-wake-lock
-python -m vobank_wake relay serve
+python -m vobank_wake relay serve --wait-tailscale 120
 ```
 `termux-wake-lock` keeps Android from putting Termux to sleep (also switch off battery optimisation for Termux and
 Tailscale). To start it after a reboot, create `~/.termux/boot/vobank-wake`:
 ```
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock
-cd ~/vobank-wake && python -m vobank_wake relay serve >> ~/vobank-wake-relay.log 2>&1
+cd ~/vobank-wake
+while true; do
+  python -m vobank_wake relay serve --wait-tailscale 120 >> ~/vobank-wake-relay.log 2>&1
+  sleep 30
+done
 ```
-and run `chmod +x ~/.termux/boot/vobank-wake`; open Termux:Boot once so Android allows it.
+The relay waits for Tailscale after boot (`--wait-tailscale 120` retries the address lookup every 5 s for up to 120 s); if it still exits, the loop starts it again after 30 s. Then run `chmod +x ~/.termux/boot/vobank-wake`; open Termux:Boot once so Android allows it.
 
 **Raspberry Pi / any Linux (systemd user service).** After `relay init`, create `~/.config/systemd/user/vobank-wake.service`:
 ```
@@ -83,7 +87,7 @@ After=network-online.target tailscaled.service
 
 [Service]
 WorkingDirectory=%h/vobank-wake
-ExecStart=/usr/bin/python3 -m vobank_wake relay serve
+ExecStart=/usr/bin/python3 -m vobank_wake relay serve --wait-tailscale 120
 Restart=on-failure
 RestartSec=10
 
@@ -92,7 +96,9 @@ WantedBy=default.target
 ```
 then `systemctl --user daemon-reload && systemctl --user enable --now vobank-wake` and, so it runs without a login,
 `sudo loginctl enable-linger $USER`. Logs: `journalctl --user -u vobank-wake`. If Tailscale comes up after the relay
-(the relay exits when it finds no Tailscale address), `Restart=on-failure` starts it again.
+(the relay waits up to 120 s for it, then exits), `Restart=on-failure` starts it again.
+
+**Lost the phone?** Run `relay init --force` on the relay device: the old pairing stops working at once (the running relay re-reads its config on the next request, no restart); pair the new phone with the new QR.
 
 If a request fails with *the relay has just started*, the page waits a few seconds and tries again by itself.
 

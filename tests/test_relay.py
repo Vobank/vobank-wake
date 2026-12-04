@@ -642,3 +642,62 @@ class Round7(unittest.TestCase):
         for bad in ("0", "70000", "x"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 R._port(bad)
+
+
+class Round8(ServerCase):
+    """Review round 8: secret rotation without restart, waiting for Tailscale, init keeps the port."""
+
+    def write_cfg(self, path, secret, bump):
+        path.write_text(json.dumps({"secret": secret, "mac": MAC}), encoding="utf-8")
+        st = path.stat()
+        os.utime(str(path), ns=(st.st_atime_ns, st.st_mtime_ns + bump))
+
+    def test_rotated_secret_is_picked_up_and_bad_file_fails_closed(self):
+        path = Path(self.tmp.name) / "relay.json"
+        self.write_cfg(path, SECRET, 0)
+        self.relay.config_file = path
+        self.relay._cfg_stat = self.relay._stat_key()
+        self.assertEqual(self.call("GET", "/api/status")[0], 200)
+        new = "n3w-" + "z" * 40
+        self.write_cfg(path, new, 1_000_000)
+        self.assertEqual(self.call("GET", "/api/status")[0], 401)                  # old signature
+        self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)      # new signature
+        path.write_text("{ not json", encoding="utf-8")
+        os.utime(str(path), ns=(0, 5_000_000_000))
+        self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 401)      # fail closed, not the old secret
+        self.assertEqual(self.call("GET", "/api/status")[0], 401)
+        self.write_cfg(path, new, 9_000_000_000)
+        self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)
+
+    def test_wait_for_tailscale_retries_then_gives_up(self):
+        t = [0.0]
+        calls = []
+
+        def ts():
+            calls.append(t[0])
+            return "100.64.0.7" if len(calls) >= 3 else None
+
+        def sleep(s):
+            t[0] += s
+        mono = lambda: t[0]
+        self.assertEqual(relay.resolve_wait_bind(None, False, 60, ts, sleep, mono), "100.64.0.7")
+        self.assertEqual(calls, [0.0, 5.0, 10.0])
+        with self.assertRaises(relay.BindError):
+            relay.resolve_wait_bind(None, False, 12, lambda: None, sleep, mono)
+        with self.assertRaises(relay.BindError):                                   # default 0: no waiting
+            relay.resolve_wait_bind(None, False, 0, lambda: None, sleep, mono)
+
+    def test_init_keeps_existing_port(self):
+        import contextlib
+        import io
+        path = Path(self.tmp.name) / "i.json"
+        base = ["init", "--mac", MAC, "--host", "100.64.0.5", "--config", str(path)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            relay.main(base + ["--port", "9000"])
+            relay.main(base)
+            self.assertEqual(json.loads(path.read_text())["port"], 9000)
+            relay.main(base + ["--port", "9100"])
+            self.assertEqual(json.loads(path.read_text())["port"], 9100)
+            path.unlink()
+            relay.main(base)
+        self.assertEqual(json.loads(path.read_text())["port"], relay.DEFAULT_PORT)

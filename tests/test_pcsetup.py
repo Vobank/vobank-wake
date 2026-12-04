@@ -1005,6 +1005,14 @@ class Round4(Base):
         self.assertEqual(self.reg.data[("HKLM", P.TS_KEY, "fDenyTSConnections")], 1)   # RDP stays off
         self.assertEqual(self.reg.data[("HKLM", P.POWER_KEY, "HiberbootEnabled")], 0)   # the rest ran
 
+    def test_skipped_unexpected_stock_rule_still_blocks(self):
+        self.sys.rules.append(self.rule(Name="RemoteDesktop-Odd name", Display="Odd", Profile="Public"))
+        ids, warns = self.plan_ids()
+        self.assertNotIn("rdp", ids)
+        text = "\n".join(warns)
+        self.assertIn("left unchanged", text)
+        self.assertIn("Odd", text)
+
     def test_rule_bound_to_tailscale_does_not_refuse(self):
         self.sys.rules.append(self.rule(Name="TS", Interface="Tailscale"))
         self.sys.rules.append(self.rule(Name="TS-In", LocalAddress="100.101.102.103"))
