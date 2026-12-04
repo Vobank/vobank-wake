@@ -606,6 +606,9 @@ def request_release() -> bool:
     return True
 
 
+LAST_HOLD_END: Optional[float] = None   # PC-clock time the last hold ended (for "slept": the last moment before the sleep)
+
+
 def keep_awake(hours: float) -> str:
     """Hold SYSTEM_REQUIRED for ``hours`` in this thread, then release it.
 
@@ -628,6 +631,7 @@ def keep_awake(hours: float) -> str:
         pass
     _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
     reason = "done"
+    hold_end = None
     try:
         end = _monotonic() + hours * 3600
         while True:
@@ -644,11 +648,14 @@ def keep_awake(hours: float) -> str:
                 slept = dw - dm > SUSPEND_JUMP or dw > HOLD_STEP + SUSPEND_JUMP
             if slept:
                 reason = "slept"
+                hold_end = w0   # the last moment the PC was known awake: a press made during the sleep still counts
                 break
             if os.path.exists(stop_path()):
                 reason = "stopped"
                 break
     finally:
+        global LAST_HOLD_END
+        LAST_HOLD_END = hold_end if hold_end is not None else _now()
         _set_execution_state(ES_CONTINUOUS)
         _rm(stop_path())
         _rm(hold_path())
@@ -678,12 +685,15 @@ def run_check(cfg: Dict[str, Any], stay: Optional[float] = None) -> str:
         publish(cfg, ACK_TEXT)
     except CheckinError as e:
         log("acknowledgement not sent: %s" % e)
+    global LAST_HOLD_END
+    LAST_HOLD_END = None
     reason = keep_awake(hours)
     if reason != "none":
         # presses made while the PC was already awake are not new wakes: the floor moves to the end of the hold
         # (on the server's clock when its offset is known), so a sleep or release is not undone at the next check
         fresh = load_config() or cfg
-        fresh["baseline_time"] = int(_now() + float(fresh.get("clock_offset", 0) or 0))
+        ended = LAST_HOLD_END if LAST_HOLD_END is not None else _now()
+        fresh["baseline_time"] = int(ended + float(fresh.get("clock_offset", 0) or 0))
         fresh["baseline_source"] = "server" if "clock_offset" in fresh else "pc"
         save_config(fresh)
     log({"done": "stay period over", "none": "no hold requested",

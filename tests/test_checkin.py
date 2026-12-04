@@ -420,6 +420,19 @@ class HoldTests(Base):
         self.assertEqual(self.states[-1], C.ES_CONTINUOUS)
         self.assertFalse(os.path.exists(C.hold_path()))
 
+    def test_a_press_made_while_the_pc_sleeps_after_a_hold_still_wakes_it(self):
+        c = self.cfg()
+        self.body = msg("p1", c["word"], self.now).encode()
+        with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=600)):   # slept 10 min during the hold
+            self.assertEqual(C.run_check(c), "woke")
+        resumed = self.now
+        c = C.load_config()
+        self.assertLess(c["baseline_time"], resumed - 300)        # the floor is the moment before the sleep
+        self.now += 600
+        self.body = msg("p2", c["word"], int(resumed - 300)).encode()   # pressed while the PC slept
+        with mock.patch.object(C, "keep_awake", return_value="none"):
+            self.assertEqual(C.run_check(c), "woke")
+
     def test_small_jump_is_not_sleep(self):
         with mock.patch.object(C, "_sleep", self.sleeper(jump_at=3, jump=30)):
             self.assertEqual(C.keep_awake(0.5), "done")
