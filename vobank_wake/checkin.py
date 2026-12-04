@@ -483,14 +483,19 @@ def task_paths(run=None) -> Tuple[Optional[str], Optional[str]]:
     cmd = re.search(r"<Command>\s*(.*?)\s*</Command>", out, re.S)
     wd = re.search(r"<WorkingDirectory>\s*(.*?)\s*</WorkingDirectory>", out, re.S)
     unq = lambda m: html.unescape(m.group(1)).strip().strip('"') if m else None   # noqa: E731
-    return unq(cmd), unq(wd)
+    c, w = unq(cmd), unq(wd)
+    # schtasks prints through the console code page when piped: a path with letters outside it comes back with "?"
+    # (or U+FFFD) and cannot be checked; report it as unknown rather than as missing
+    bad = lambda x: x is not None and ("?" in x or "�" in x)   # noqa: E731
+    return (None if bad(c) else c), (None if bad(w) else w)
 
 
 def enable_hint() -> str:
     """How to (re)create the task: the plugin's launcher by absolute path (the plain name is not on PATH)."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     launcher = os.path.join(root, "launcher", "vobank-wake.cmd" if os.name == "nt" else "vobank-wake")
-    return '/wake:setup in Claude Code, or "%s" checkin enable' % launcher
+    return ('/wake:setup in Claude Code, or in PowerShell: & "%s" checkin enable (in cmd without the "& ")' % launcher
+            if os.name == "nt" else '/wake:setup in Claude Code, or "%s" checkin enable' % launcher)
 
 
 # --------------------------------------------------------------------------- mailbox
@@ -802,7 +807,7 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
     try:
         cfg = load_config()
     except CheckinError as e:
-        return [_chk("checkin_config", "FAIL", str(e), "run: checkin enable --rotate")]
+        return [_chk("checkin_config", "FAIL", str(e), "run: " + enable_hint() + " --rotate")]
     if cfg is None and not force:
         return []
     out: List[Dict[str, Any]] = []
@@ -848,7 +853,7 @@ def doctor_checks(run=None, force: bool = False) -> List[Dict[str, Any]]:
         elif re.search(r"S0 Low Power Idle", joined, re.I):
             out.append(_chk("checkin_sleep", "warn", "this PC uses Modern Standby; the hold may not notice a sleep "
                             "- use `checkin release` before putting it to sleep",
-                            "run: vobank-wake checkin test, then sleep the PC"))
+                            "run: " + enable_hint().replace("checkin enable", "checkin test") + ", then sleep the PC"))
         else:
             out.append(_chk("checkin_sleep", "FAIL", "no Sleep state is available (only hibernate or none)",
                             "enable S3 / 'Sleep' in the BIOS, or use a device at home"))

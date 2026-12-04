@@ -803,6 +803,12 @@ class DoctorTests(Base):
         self.assertIn("checkin enable", by["checkin_paths"]["fix"])
         self.assertNotIn("run: vobank-wake checkin", by["checkin_paths"]["fix"])   # the launcher by its full path
 
+    def test_unreadable_non_ascii_task_path_is_not_reported_missing(self):
+        xml = StatusDisableTests.XML.replace("<Settings>", r"<Actions><Exec><Command>C:\Users\?????\pythonw.exe"
+                                             r"</Command><WorkingDirectory>C:\Users\?????\wake</WorkingDirectory>"
+                                             r"</Exec></Actions><Settings>")
+        self.assertNotIn("checkin_paths", self.run_with(task_xml=xml))
+
     def test_absent_without_config_and_not_forced(self):
         self.assertEqual(C.doctor_checks(lambda a: self.fail("must not run")), [])
 
