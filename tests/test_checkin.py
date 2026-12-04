@@ -377,6 +377,12 @@ class RunTests(Base):
         with open(C.log_path(), encoding="utf-8") as f:
             self.assertIn("could not save", f.read())
 
+    def test_an_incomplete_http_read_is_a_retried_network_error(self):
+        import http.client
+        with mock.patch.object(C.urllib.request.OpenerDirector, "open", side_effect=http.client.IncompleteRead(b"x")):
+            with self.assertRaises(C.CheckinError):      # a network error the retry loop handles, not a crash
+                REAL_GET("https://ntfy.sh/x/json?poll=1", 1, 1024)
+
     def test_forget_during_a_poll_is_not_undone(self):
         c = self.cfg()
         self.body = b""

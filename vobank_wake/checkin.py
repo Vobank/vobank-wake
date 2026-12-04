@@ -22,6 +22,7 @@ import secrets
 import subprocess
 import sys
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -165,7 +166,7 @@ def _http_get(url: str, timeout: float = HTTP_TIMEOUT, cap: int = RESPONSE_CAP) 
                     break
                 chunks.append(line)
                 total += len(line)
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise CheckinError("mailbox unreachable: %s" % e)
     body = _Body(b"".join(chunks))
     body.truncated = truncated
@@ -182,7 +183,7 @@ def _http_post(url: str, text: str, timeout: float = HTTP_TIMEOUT) -> None:
     try:
         with opener.open(req, timeout=timeout) as r:
             r.read(RESPONSE_CAP)
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         raise CheckinError("could not publish: %s" % e)
 
 
@@ -1095,7 +1096,11 @@ def cmd_run(argv: List[str]) -> int:
     if cfg.get("disabled"):
         log("check-in is disabled; nothing to do")
         return 0
-    return 1 if run_check(cfg, a.stay) == "error" else 0
+    try:
+        return 1 if run_check(cfg, a.stay) == "error" else 0
+    except Exception as e:   # pythonw has no console: whatever went wrong must reach the log
+        log("check-in run failed unexpectedly: %s: %s" % (type(e).__name__, e))
+        return 1
 
 
 def _ts(v: Any) -> str:
@@ -1212,7 +1217,9 @@ def cmd_test(argv: List[str]) -> int:
     except CheckinError as e:
         log("could not move the floor: %s" % e)
         print("warning: could not move the floor past the test message: %s" % e, file=sys.stderr)
-    print("FAILED: the wake word was not found (%s)." % (cfg.get("last_error") or "nothing in the mailbox"),
+    why = (cfg.get("last_error") or ("the check could not complete (checkin.json could not be written: see %s)"
+                                     % log_path() if res == "error" else "nothing in the mailbox"))
+    print("FAILED: the wake word was not found (%s)." % why,
           file=sys.stderr)
     return 1
 
