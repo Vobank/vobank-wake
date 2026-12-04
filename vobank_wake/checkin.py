@@ -356,7 +356,32 @@ def save_config(cfg: Dict[str, Any]) -> None:
     tmp = config_path() + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         json.dump(cfg, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())   # a power cut right after a check must not leave an empty file
     os.replace(tmp, config_path())
+
+
+POLL_FIELDS = ("last_id", "last_msg_time", "last_check", "last_error", "last_wake", "clock_offset", "baseline_time",
+               "baseline_source")
+
+
+def save_poll_state(cfg: Dict[str, Any]) -> bool:
+    """Write back only what a check changed, into the file as it is NOW: `enable --rotate` or `disable --forget` may
+    have run meanwhile (a poll can take ~55 s on a bad network), and a stale copy must never undo them.  Skips the
+    write when the file is gone or holds another topic/word.  Returns whether it wrote."""
+    try:
+        cur = load_config()
+    except CheckinError:
+        return False
+    if cur is None or cur.get("topic") != cfg.get("topic") or cur.get("word") != cfg.get("word"):
+        return False
+    for k in POLL_FIELDS:
+        if k in cfg:
+            cur[k] = cfg[k]
+        else:
+            cur.pop(k, None)
+    save_config(cur)
+    return True
 
 
 def log(line: str) -> None:
@@ -740,16 +765,16 @@ def _check_once(cfg: Dict[str, Any], stay: Optional[float]) -> str:
         wake = poll_with_retry(cfg)
     except CheckinError as e:
         cfg["last_error"] = str(e)
-        save_config(cfg)
+        save_poll_state(cfg)
         log("check failed: %s" % e)
         return "error"
     cfg.pop("last_error", None)
     if wake is None:
-        save_config(cfg)
+        save_poll_state(cfg)
         log("no wake word")
         return "nothing"
     cfg["last_wake"] = int(_now())
-    save_config(cfg)           # remember the message BEFORE holding, so a crash cannot replay it
+    save_poll_state(cfg)           # remember the message BEFORE holding, so a crash cannot replay it
     log("wake word received (message %s); keeping the PC awake for %s h" % (wake["id"], hours))
     try:
         publish(cfg, ACK_TEXT)

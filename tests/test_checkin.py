@@ -304,6 +304,32 @@ class PollTests(Base):
 
 
 class RunTests(Base):
+    def test_rotate_during_a_poll_is_not_undone(self):
+        c = self.cfg()
+        old_topic = c["topic"]
+        self.body = b""
+        real_get = C._http_get
+
+        def get_and_rotate(*a, **k):
+            fresh = dict(C.load_config(), topic="vw-" + "B" * 32, word="wake-zzzzzzzz")   # `enable --rotate` meanwhile
+            C.save_config(fresh)
+            return real_get(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get_and_rotate):
+            C.run_check(c)
+        self.assertNotEqual(C.load_config()["topic"], old_topic)
+
+    def test_forget_during_a_poll_is_not_undone(self):
+        c = self.cfg()
+        self.body = b""
+        real_get = C._http_get
+
+        def get_and_forget(*a, **k):
+            os.remove(C.config_path())
+            return real_get(*a, **k)
+        with mock.patch.object(C, "_http_get", side_effect=get_and_forget):
+            C.run_check(c)
+        self.assertFalse(os.path.exists(C.config_path()))
+
     def test_a_press_made_during_a_hold_does_not_wake_again_after_it(self):
         c = self.cfg()
         self.body = msg("p1", c["word"], self.now).encode()
