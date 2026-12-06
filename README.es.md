@@ -1,6 +1,6 @@
 # Wake — enciende tu PC desde cualquier lugar y sigue trabajando
 
-[English](README.md) | [Русский](README.ru.md) | [简体中文](README.zh-CN.md) | [**Español**](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md) | [Polski](README.pl.md) | [Українська](README.uk.md)
+[English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [**Español**](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
 Tu PC está apagado y no estás en casa. Pulsa **Encender PC** en el móvil, espera hasta que diga *activo*, conéctate con
 Escritorio remoto (Remote Desktop), escribe tu contraseña de Windows — y Visual Studio ya está abierto con tu proyecto.
