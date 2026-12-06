@@ -2,6 +2,8 @@
 
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [**Polski**](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
+**Strona:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/pl/index.html) — wszystkie wtyczki Vobank dla Claude Code w jednym miejscu
+
 Twój komputer jest wyłączony, a ty nie jesteś w domu. Naciśnij w telefonie **Włącz komputer**, poczekaj, aż pojawi się *online*, połącz się
 przez Pulpit zdalny (Remote Desktop), wpisz hasło do Windows — a Visual Studio jest już otwarte z twoim projektem.
 

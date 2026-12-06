@@ -2,6 +2,8 @@
 
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [**日本語**](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
+**ウェブサイト:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/ja/index.html) — Claude Code 向け Vobank プラグインをまとめて紹介
+
 PCの電源は切れていて、あなたは家にいません。スマートフォンで **PCを起動** を押し、*起動中* と表示されるまで待ち、
 リモートデスクトップ(Remote Desktop)で接続し、Windowsのパスワードを入力すると、Visual Studioがすでにプロジェクトを開いた状態で待っています。
 

@@ -2,6 +2,8 @@
 
 [**English**](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
+**Website:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/en/index.html) — all Vobank plugins for Claude Code in one place
+
 Your PC is off and you are not at home. Press **Turn on PC** on your phone, wait until it says *up*, connect with
 Remote Desktop, type your Windows password — and Visual Studio is already open with your project.
 

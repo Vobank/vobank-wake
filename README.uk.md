@@ -2,6 +2,8 @@
 
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [**Українська**](README.uk.md)
 
+**Сайт:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/uk/index.html) — усі плагіни Vobank для Claude Code в одному місці
+
 ПК вимкнений, а ви не вдома. Натисніть на телефоні **«Увімкнути ПК»**, зачекайте, доки з'явиться «у мережі», підключіться через
 Віддалений робочий стіл (Remote Desktop), введіть пароль Windows — і Visual Studio вже відкрита з вашим проєктом.
 

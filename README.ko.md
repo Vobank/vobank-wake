@@ -2,6 +2,8 @@
 
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [**한국어**](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
+**웹사이트:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/ko/index.html) — Claude Code용 Vobank 플러그인을 한곳에서
+
 PC가 꺼져 있고 집에 없습니다. 휴대폰에서 **PC 켜기**를 누르고 *켜짐*이라고 표시될 때까지 기다린 뒤,
 원격 데스크톱(Remote Desktop)으로 연결해 Windows 비밀번호를 입력하면, Visual Studio가 이미 프로젝트를 연 채로 기다리고 있습니다.
 

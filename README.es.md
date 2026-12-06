@@ -2,6 +2,8 @@
 
 [English](README.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [**Español**](README.es.md) | [Português (Brasil)](README.pt-BR.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [Polski](README.pl.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md)
 
+**Sitio web:** [vobank.github.io/vobank-site](https://vobank.github.io/vobank-site/es/index.html) — todos los plugins de Vobank para Claude Code en un solo lugar
+
 Tu PC está apagado y no estás en casa. Pulsa **Encender PC** en el móvil, espera hasta que diga *activo*, conéctate con
 Escritorio remoto (Remote Desktop), escribe tu contraseña de Windows — y Visual Studio ya está abierto con tu proyecto.
 
