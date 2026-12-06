@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Web page: Italian (13 languages).
+
 ## 0.1.0 - 2026-12-05
 
 First version.

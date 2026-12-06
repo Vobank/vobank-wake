@@ -3,7 +3,7 @@
  * #pair=... fragment, is kept in localStorage and never sent over the network. */
 'use strict';
 
-const SUPPORTED = ['en', 'ru', 'zh-CN', 'es', 'pt-BR', 'de', 'fr', 'ja', 'ko', 'tr', 'pl', 'uk'];
+const SUPPORTED = ['en', 'ru', 'zh-CN', 'es', 'pt-BR', 'de', 'fr', 'it', 'ja', 'ko', 'tr', 'pl', 'uk'];
 const T = {
   en: { title: 'Turn on PC', turnOn: 'Turn on PC', up: 'PC is on', down: 'PC is off', checking: 'Checking…', connect: 'Connect (Remote Desktop)',
     sent: 'Wake signal sent. The PC needs about a minute to start.', rate: 'Too many wake requests. Try again in a few minutes.',
@@ -30,6 +30,11 @@ const T = {
     needPair: 'Non appairé. Ouvrez le lien d’appairage affiché par « relay init » (il se termine par #pair=…).',
     unauth: 'Refusé : non appairé avec ce relais, ou l’horloge du téléphone est fausse. Appairez à nouveau.', fake: 'La réponse n’est pas authentique et a été ignorée.',
     error: 'Une erreur est survenue', offline: 'Le relais est injoignable.', starting: 'Le relais vient de démarrer ; nouvelle tentative dans quelques secondes…' },
+  it: { title: 'Accendi il PC', turnOn: 'Accendi il PC', up: 'Il PC è acceso', down: 'Il PC è spento', checking: 'Controllo…', connect: 'Connetti (Desktop remoto)',
+    sent: 'Segnale di accensione inviato. Il PC impiega circa un minuto ad avviarsi.', rate: 'Troppe richieste di accensione. Riprova tra qualche minuto.',
+    needPair: 'Non associato. Apri il link di associazione mostrato da «relay init» (termina con #pair=…).',
+    unauth: 'Rifiutato: non associato a questo relay, oppure l'orologio del telefono è sbagliato. Associa di nuovo.', fake: 'La risposta non è autentica ed è stata ignorata.',
+    error: 'Qualcosa è andato storto', offline: 'Impossibile raggiungere il relay.', starting: 'Il relay è appena stato avviato; riprovo tra pochi secondi…' },
   ja: { title: 'PCを起動', turnOn: 'PCを起動', up: 'PCは起動中です', down: 'PCは停止中です', checking: '確認中…', connect: '接続(リモートデスクトップ)',
     sent: '起動信号を送信しました。PCが起動するまで約1分かかります。', rate: 'リクエストが多すぎます。数分後にもう一度お試しください。',
     needPair: 'ペアリングされていません。「relay init」が表示したペアリングリンク(末尾が #pair=…)を開いてください。',

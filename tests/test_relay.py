@@ -673,18 +673,18 @@ class ConfigAndCli(unittest.TestCase):
 
 
 class WebPage(unittest.TestCase):
-    def test_relay_starting_text_in_all_twelve_languages(self):
+    def test_relay_starting_text_in_all_languages(self):
         import re
         text = (Path(relay.WEB_DIR) / "app.js").read_text(encoding="utf-8")
         table = text.split("const T = {", 1)[1].split("\n};", 1)[0]
         blocks = re.split(r"\n  '?([A-Za-z-]+)'?: \{", "\n" + table)
         langs = dict(zip(blocks[1::2], blocks[2::2]))
-        self.assertEqual(sorted(langs), sorted(["en", "ru", "de", "es", "fr", "ja", "ko", "pl", "pt-BR", "tr", "uk",
+        self.assertEqual(sorted(langs), sorted(["en", "ru", "de", "es", "fr", "it", "ja", "ko", "pl", "pt-BR", "tr", "uk",
                                                 "zh-CN"]))
         for lang, body in langs.items():
             m = re.search(r"starting: '([^']{10,})'", body)
             self.assertIsNotNone(m, lang)
-        self.assertEqual(len({re.search(r"starting: '([^']+)'", b).group(1) for b in langs.values()}), 12)
+        self.assertEqual(len({re.search(r"starting: '([^']+)'", b).group(1) for b in langs.values()}), 13)
 
 
 class MainCli(unittest.TestCase):

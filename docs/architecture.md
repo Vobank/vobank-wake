@@ -90,7 +90,7 @@ phone / laptop ── Tailscale ──► relay (always-on device at home) ─�
      over timestamp, nonce, method, path, body hash; nonces remembered 10 min; clock window: a request dated up to 120 s before the relay's clock is accepted, one dated more than 10 s ahead is refused, and so is one dated before the relay started (+10 s)) — reuse its `sign.js`
      and the server-side check algorithm (copy, credited). Log of wakes (time, client address) in
      `~/.local/state/vobank-wake/wake.log`. Never runs commands from requests; no shell.
-   - The web page is in 12 languages (en ru de es fr ja ko pl pt-BR tr uk zh-CN), dark/light like autopilot-remote.
+   - The web page is in 13 languages (en ru de es fr it ja ko pl pt-BR tr uk zh-CN), dark/light like autopilot-remote.
 4. `vobank_wake/__main__.py` — CLI: `python -m vobank_wake {doctor,setup,undo,wake,relay}`; `wake --mac … [--broadcast
    …]` sends a packet from any machine on the LAN (and is what router-less users can run from an always-on PC).
 5. Router path (no relay): `docs/routers.md` gives honest pointers per common router (FRITZ!Box, Keenetic, ASUS,
