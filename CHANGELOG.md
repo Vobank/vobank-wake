@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Web page: Italian (13 languages).
+- Web page: warm look shared with the autopilot phone app (ivory or warm charcoal, clay button, serif heading).
 
 ## 0.1.0 - 2026-12-05
 
