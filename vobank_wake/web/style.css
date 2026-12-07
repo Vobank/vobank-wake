@@ -1,11 +1,11 @@
 /* Warm Claude-like look shared with the autopilot phone app (ivory paper, clay accent, serif heading), with our own
    mark: no Anthropic logo or spark. Text colours hold 4.5:1 or more on --bg and --card, in light and dark. */
-:root { color-scheme: light dark; --bg: #faf9f5; --fg: #1f1e1d; --card: #ffffff; --line: #e6e2d6; --accent: #b0502f;
-  --accent-text: #ffffff; --ok: #2f7a4b; --bad: #b3261e; --muted: #5e5c55;
+:root { color-scheme: light dark; --bg: #faf9f5; --fg: #1f1e1d; --card: #ffffff; --line: #e6e2d6; --accent: #a14526;
+  --accent-text: #ffffff; --ok: #28683f; --bad: #a8231b; --muted: #5e5c55;
   --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Noto Serif", "Times New Roman", serif; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #1f1e1d; --fg: #f2f0e9; --card: #2a2927; --line: #3d3b37; --accent: #e08a6b; --accent-text: #1f1e1d;
-    --ok: #6cc08b; --bad: #f08c7a; --muted: #aca89d; }
+  :root { --bg: #1f1e1d; --fg: #f2f0e9; --card: #2a2927; --line: #3d3b37; --accent: #eca58c; --accent-text: #1f1e1d;
+    --ok: #7ccb98; --bad: #f49a8a; --muted: #b8b4a9; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
