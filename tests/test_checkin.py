@@ -228,11 +228,11 @@ class PollTests(Base):
             def __enter__(s): return s
             def __exit__(s, *a): return False
 
-        class O:
+        class Opener:
             def __init__(s, data): s.data = data
             def open(s, req, timeout=None): return R(s.data)
         data = b"aaaa\nbbbb\ncccc\n"
-        with mock.patch.object(C.urllib.request, "build_opener", return_value=O(data)):
+        with mock.patch.object(C.urllib.request, "build_opener", return_value=Opener(data)):
             r = REAL_GET("https://ntfy.sh/t/json", 10, 100)
             self.assertEqual((bytes(r), r.truncated), (data, False))
             r = REAL_GET("https://ntfy.sh/t/json", 10, 11)
@@ -863,7 +863,6 @@ class StatusDisableTests(Base):
 
     def test_test_survives_a_failing_save(self):
         self.cfg()
-        real = C.save_config
 
         def failing(cfg):
             raise C.CheckinError("locked")
