@@ -17,7 +17,7 @@ version, so **check your model's manual** or the vendor's support pages for the 
 | OpenWrt | Install the `etherwake` or `wol` package (or `luci-app-wol` for the web page). |
 
 Provider-supplied cable boxes (Vodafone/UPC Connect Box and similar) usually have no Wake-on-LAN: use the relay
-(see the README, "Running the relay on an always-on device").
+(see the [guide](guide.md#running-the-relay-on-an-always-on-device)).
 
 A router can only be reached from outside through your own VPN. Do not forward any port to it to make the button
 work: put the router's page behind Tailscale (a subnet router) or use the relay, which is reachable only over

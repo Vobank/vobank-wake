@@ -10,6 +10,6 @@ supported; fixes ship as a new release with a note in CHANGELOG.md.
 
 ## What vobank-wake changes and how it is protected
 
-The full description is the [Security section of the README](README.md#security): Remote Desktop is reachable only
+The full description is the [Security section of the guide](docs/guide.md#security): Remote Desktop is reachable only
 through Tailscale (never opened to the internet), every system change made by `setup` is recorded and reverted
 exactly by `undo`, relay requests are signed, and check-in mode reads only a private ntfy.sh topic that you choose.
