@@ -11,6 +11,8 @@ Claude Code eklentilerinden oluşan [Vobank](https://github.com/Vobank) ailesini
 [autopilot telefon uygulaması](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) da bu düğmeyi gösterebilir.
 Yalnızca Python standart kütüphanesi; bize ait hesap ya da bulut yok.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Ne yapar
 - Bilgisayarınızı telefondan tek düğmeyle açar; ardından Uzak Masaüstü ile bağlanırsınız ve projeniz açılır.
 - Evde sürekli açık bir cihazla (yönlendiricinizin Wake-on-LAN özelliği veya küçük bir röle) ya da Uyku + check-in ile herhangi bir yönlendiriciyle çalışır.

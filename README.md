@@ -11,6 +11,8 @@ Part of the [Vobank](https://github.com/Vobank) family of Claude Code plugins. W
 [autopilot phone app](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) can show the button too.
 Pure Python standard library, no accounts or cloud of ours.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## What it does
 - Turns your PC on from your phone with one button, then you connect with Remote Desktop and your project opens.
 - Works with an always-on device at home (your router's Wake-on-LAN or a tiny relay), or with any router via Sleep + check-in.
