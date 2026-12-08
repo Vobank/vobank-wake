@@ -11,6 +11,8 @@ Claude Code プラグインの [Vobank](https://github.com/Vobank) ファミリ�
 [autopilot スマートフォンアプリ](https://github.com/Vobank/claude-code-autopilot/tree/main/remote)にもこのボタンを表示できます。
 Python 標準ライブラリのみ。アカウントも、こちらで用意するクラウドも不要です。
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## できること
 - スマートフォンのボタン 1 つで PC の電源を入れます。そのあとリモートデスクトップで接続すると、プロジェクトが開きます。
 - 自宅に常時稼働のデバイス(ルーターの Wake-on-LAN または小型リレー)があればそれを使い、どのルーターでもスリープ + チェックインで動作します。

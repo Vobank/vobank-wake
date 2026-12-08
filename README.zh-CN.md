@@ -11,6 +11,8 @@
 [autopilot 手机应用](https://github.com/Vobank/claude-code-autopilot/tree/main/remote)也可以显示这个按钮。
 仅使用 Python 标准库，无需账号，也没有我们的云服务。
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## 它能做什么
 - 在手机上点一个按钮就能给电脑开机，随后用远程桌面连接，你的项目就会打开。
 - 可配合家里一台常开的设备（路由器的 Wake-on-LAN 或一个小型中继），也可通过休眠 + 签到配合任何路由器使用。

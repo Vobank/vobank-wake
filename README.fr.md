@@ -11,6 +11,8 @@ Fait partie de la famille [Vobank](https://github.com/Vobank) de plugins pour Cl
 [application mobile d'autopilot](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) peut aussi afficher le bouton.
 Bibliothèque standard Python uniquement, sans compte ni cloud de notre part.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Ce que ça fait
 - Allume votre PC depuis votre téléphone d'un simple bouton ; vous vous connectez ensuite avec le Bureau à distance et votre projet s'ouvre.
 - Fonctionne avec un appareil toujours allumé chez vous (le Wake-on-LAN de votre routeur ou un petit relais), ou avec n'importe quel routeur via Veille + check-in.

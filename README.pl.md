@@ -11,6 +11,8 @@ Część rodziny wtyczek do Claude Code [Vobank](https://github.com/Vobank). Dzi
 [aplikacja autopilota na telefon](https://github.com/Vobank/claude-code-autopilot/tree/main/remote).
 Wyłącznie biblioteka standardowa Pythona, bez kont i bez naszej chmury.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Co robi
 - Włącza komputer z telefonu jednym przyciskiem, potem łączysz się przez Pulpit zdalny i otwiera się twój projekt.
 - Działa z urządzeniem stale włączonym w domu (Wake-on-LAN w routerze albo malutki przekaźnik) lub z dowolnym routerem dzięki trybowi uśpienia + check-in.

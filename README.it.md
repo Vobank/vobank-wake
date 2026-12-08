@@ -11,6 +11,8 @@ Fa parte della famiglia [Vobank](https://github.com/Vobank) di plugin per Claude
 [app per telefono di autopilot](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) può mostrare il pulsante.
 Solo libreria standard di Python, nessun account né cloud nostro.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Cosa fa
 - Accende il PC dal telefono con un solo pulsante; poi ti connetti con Desktop remoto e il progetto si apre.
 - Funziona con un dispositivo sempre acceso a casa (il Wake-on-LAN del router o un piccolo relay), oppure con qualsiasi router tramite Sospensione + check-in.

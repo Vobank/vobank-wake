@@ -11,6 +11,8 @@ Teil der [Vobank](https://github.com/Vobank)-Familie von Claude-Code-Plugins. Fu
 [Autopilot-Handy-App](https://github.com/Vobank/claude-code-autopilot/tree/main/remote) kann den Button ebenfalls anzeigen.
 Reine Python-Standardbibliothek, keine Konten und keine Cloud von uns.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Was es macht
 - Schaltet deinen PC per Handy mit einem Button ein; danach verbindest du dich per Remote Desktop und dein Projekt öffnet sich.
 - Funktioniert mit einem Always-on-Gerät zu Hause (Wake-on-LAN deines Routers oder ein winziges Relay) oder mit jedem Router über Sleep + Check-in.

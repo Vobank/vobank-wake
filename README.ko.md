@@ -11,6 +11,8 @@ Claude Code 플러그인 [Vobank](https://github.com/Vobank) 제품군의 일부
 [autopilot 휴대폰 앱](https://github.com/Vobank/claude-code-autopilot/tree/main/remote)에서도 이 버튼을 표시할 수 있습니다.
 순수 Python 표준 라이브러리만 사용하며, 계정도 우리 쪽 클라우드도 필요 없습니다.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## 하는 일
 - 휴대폰의 버튼 하나로 PC를 켭니다. 그다음 원격 데스크톱으로 연결하면 프로젝트가 열립니다.
 - 집에 항상 켜져 있는 장치(공유기의 Wake-on-LAN 또는 작은 릴레이)와 함께 쓰거나, 절전 + 체크인 방식으로 어떤 공유기에서도 동작합니다.

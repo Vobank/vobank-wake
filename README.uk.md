@@ -11,6 +11,8 @@
 [мобільний застосунок autopilot](https://github.com/Vobank/claude-code-autopilot/tree/main/remote).
 Лише стандартна бібліотека Python, без облікових записів і без нашої хмари.
 
+<p align="center"><img src="docs/screenshots/phone-page.png" alt="The Wake phone page: the PC is off, one button turns it on" width="320"></p>
+
 ## Що він робить
 - Вмикає ваш ПК з телефона однією кнопкою, потім ви підключаєтеся через Віддалений робочий стіл, і відкривається ваш проєкт.
 - Працює з пристроєм удома, який завжди ввімкнений (Wake-on-LAN вашого роутера або крихітне реле), або з будь-яким роутером через Сон + check-in.
