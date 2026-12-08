@@ -111,7 +111,7 @@ def _run(argv: List[str]) -> Tuple[int, str, str]:
     def dec(b: bytes) -> str:
         for enc in ("utf-8", "utf-16"):
             try:
-                if enc == "utf-16" and not b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                if enc == "utf-16" and b[:2] not in (b"\xff\xfe", b"\xfe\xff"):
                     continue
                 return b.decode(enc)
             except UnicodeDecodeError:

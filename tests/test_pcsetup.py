@@ -197,7 +197,8 @@ class SetupTests(Base):
     def test_argv_per_step(self):
         rc, out = self.call("setup", "--yes", "--project", self.proj)
         self.assertEqual(rc, 0, out)
-        ps = lambda s: [POWERSHELL, "-NoProfile", "-Command", s]
+        def ps(s):
+            return [POWERSHELL, "-NoProfile", "-Command", s]
         ch = self.sys.changes
         self.assertIn(ps("Set-NetAdapterPowerManagement -Name 'Ethernet 2' -WakeOnMagicPacket Enabled"), ch)
         self.assertIn(ps("New-NetFirewallRule -Name 'vobank-wake-rdp-tailscale' -DisplayName "

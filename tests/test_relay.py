@@ -497,7 +497,8 @@ class BindRules(unittest.TestCase):
         self.assertIn("Tailscale", str(cm.exception))
 
     def test_explicit_bind_only_tailscale_or_loopback(self):
-        no_ts = lambda: None
+        def no_ts():
+            return None
         for ok in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "127.0.0.1"):
             self.assertEqual(relay.resolve_bind(ok, False, tailscale=no_ts), ok)
         for bad in ("0", "", "0.0.0.0", "192.168.1.5", "10.0.0.2", "100.128.0.1", "100.63.255.255",
@@ -753,7 +754,8 @@ class Round8(ServerCase):
         self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 200)      # new signature
         path.write_text("{ not json", encoding="utf-8")
         os.utime(str(path), ns=(0, 5_000_000_000))
-        import contextlib, io
+        import contextlib
+        import io
         with contextlib.redirect_stderr(io.StringIO()):   # the reload failure is reported once on stderr
             self.assertEqual(self.call("GET", "/api/status", secret=new)[0], 401)  # fail closed, not the old secret
         self.assertEqual(self.call("GET", "/api/status")[0], 401)
@@ -772,7 +774,8 @@ class Round8(ServerCase):
 
         def sleep(s):
             t[0] += s
-        mono = lambda: t[0]
+        def mono():
+            return t[0]
         self.assertEqual(relay.resolve_wait_bind(None, False, 60, ts, sleep, mono), "100.64.0.7")
         self.assertEqual(calls, [0.0, 5.0, 10.0])
         with self.assertRaises(relay.BindError):
